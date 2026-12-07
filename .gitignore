@@ -1,5 +1,17 @@
 artifact-*/
 backend-test/
 build/
+dist/
+reports/
+src/reports/
+src/hotfix-config.json
+src/hotfix-*.json
+src/inspect-*.json
+src/*.tmp
 __pycache__/
 *.pyc
+.pytest_cache/
+app/build/
+app/.dart_tool/
+app/.flutter-plugins*
+app/windows/flutter/ephemeral/
