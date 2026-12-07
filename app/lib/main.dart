@@ -1,122 +1,415 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import 'models/telemetry.dart';
+import 'pages/monitor_page.dart';
+import 'pages/registers_page.dart';
+import 'pages/service_page.dart';
+import 'services/hotfix_api.dart';
+import 'theme/app_theme.dart';
+import 'widgets/k50_section.dart';
+
 void main() {
-  runApp(const MyApp());
+  runApp(const Fa507nvPowerApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class Fa507nvPowerApp extends StatefulWidget {
+  const Fa507nvPowerApp({
+    super.key,
+    this.enablePolling = true,
+    this.initialPort = 18787,
+  });
 
-  // This widget is the root of your application.
+  final bool enablePolling;
+  final int initialPort;
+
+  @override
+  State<Fa507nvPowerApp> createState() => _Fa507nvPowerAppState();
+}
+
+class _Fa507nvPowerAppState extends State<Fa507nvPowerApp> {
+  ThemeMode _themeMode = ThemeMode.dark;
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+      title: 'FA507NV Power Console',
+      debugShowCheckedModeBanner: false,
+      themeMode: _themeMode,
+      theme: AppTheme.build(Brightness.light),
+      darkTheme: AppTheme.build(Brightness.dark),
+      home: ConsoleShell(
+        enablePolling: widget.enablePolling,
+        initialPort: widget.initialPort,
+        isDark: _themeMode == ThemeMode.dark,
+        onToggleTheme: () {
+          setState(() {
+            _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+          });
+        },
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
+class ConsoleShell extends StatefulWidget {
+  const ConsoleShell({
+    super.key,
+    required this.isDark,
+    required this.onToggleTheme,
+    this.enablePolling = true,
+    this.initialPort = 18787,
+  });
 
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+  final bool isDark;
+  final VoidCallback onToggleTheme;
+  final bool enablePolling;
+  final int initialPort;
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<ConsoleShell> createState() => _ConsoleShellState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _ConsoleShellState extends State<ConsoleShell> {
+  late final HotfixApiClient _api;
+  Timer? _timer;
+  int _tab = 0;
+  bool _connected = false;
+  bool _busy = false;
+  bool _loadingDiag = false;
+  bool _pollingInFlight = false;
+  PowerStatusSnapshot _snapshot = PowerStatusSnapshot.sampleCapturedQc();
+  List<HistoryPoint> _history = PowerStatusSnapshot.sampleCapturedHistory();
+  Map<String, dynamic>? _diagDump;
+  AutostartInfo? _autostart;
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
-    });
+  @override
+  void initState() {
+    super.initState();
+    _api = HotfixApiClient(port: widget.initialPort);
+    if (widget.enablePolling) {
+      _pollOnce(fetchFullHistory: true);
+      _timer = Timer.periodic(
+        const Duration(milliseconds: 600),
+        (_) => _pollOnce(fetchFullHistory: false),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _pollOnce({required bool fetchFullHistory}) async {
+    if (_pollingInFlight) return;
+    _pollingInFlight = true;
+    try {
+      final wasConnected = _connected;
+      final st = await _api.fetchStatus();
+      List<HistoryPoint>? hist;
+      AutostartInfo? auto;
+      if (!wasConnected || fetchFullHistory) {
+        hist = await _api.fetchHistory(limit: 180);
+        auto = await _api.fetchAutostart();
+      } else {
+        hist = await _api.fetchHistory(limit: 180);
+      }
+      if (!mounted) return;
+      setState(() {
+        _connected = true;
+        _snapshot = st;
+        _history = hist!;
+        if (auto != null) _autostart = auto;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      if (_connected) {
+        setState(() {
+          _connected = false;
+        });
+      }
+    } finally {
+      _pollingInFlight = false;
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _runAction(Future<void> Function() fn, {String? okMsg}) async {
+    setState(() => _busy = true);
+    try {
+      await fn();
+      if (okMsg != null) _toast(okMsg);
+    } catch (e) {
+      _toast('操作失败: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final p = AppTheme.paletteOf(context);
+    final s = _snapshot;
+
+    final connColor = _connected ? (s.isMock ? p.cyan : p.emerald) : p.amber;
+    final connText = _connected
+        ? (s.isMock ? 'MOCK · 127.0.0.1:${_api.port}' : 'LIVE · PawnIO I2EC')
+        : '离线回放预览';
+
     return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+      body: Row(
+        children: [
+          Container(
+            width: 82,
+            decoration: BoxDecoration(
+              color: p.surface,
+              border: Border(right: BorderSide(color: p.border, width: 1)),
             ),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+            child: Column(
+              children: [
+                const SizedBox(height: 16),
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: p.cyan.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: p.cyan.withValues(alpha: 0.45)),
+                  ),
+                  child: Icon(Icons.electric_bolt_rounded, color: p.cyan, size: 22),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'FA507NV',
+                  style: AppTheme.mono(context, size: 9.8, weight: FontWeight.w700, color: p.textSecondary),
+                ),
+                const SizedBox(height: 14),
+                Expanded(
+                  child: NavigationRail(
+                    selectedIndex: _tab,
+                    labelType: NavigationRailLabelType.all,
+                    minWidth: 80,
+                    onDestinationSelected: (i) {
+                      setState(() => _tab = i);
+                      if (i == 1 && _connected && _diagDump == null) {
+                        _refreshDiag();
+                      }
+                      if (i == 2 && _connected) {
+                        _refreshAutostart();
+                      }
+                    },
+                    destinations: const [
+                      NavigationRailDestination(
+                        icon: Icon(Icons.monitor_heart_outlined),
+                        selectedIcon: Icon(Icons.monitor_heart_rounded),
+                        label: Text('实时'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.developer_board_outlined),
+                        selectedIcon: Icon(Icons.developer_board_rounded),
+                        label: Text('寄存器'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.tune_outlined),
+                        selectedIcon: Icon(Icons.tune_rounded),
+                        label: Text('服务'),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: widget.isDark ? '切换浅色主题' : '切换深色主题',
+                  onPressed: widget.onToggleTheme,
+                  icon: Icon(
+                    widget.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                    size: 20,
+                    color: p.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+            ),
+          ),
+          Expanded(
+            child: Column(
+              children: [
+                // Compact desktop top header bar
+                Container(
+                  height: 48,
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    border: Border(bottom: BorderSide(color: p.border, width: 1)),
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        'FA507NV USB-C Power Console',
+                        style: TextStyle(fontSize: 13.8, fontWeight: FontWeight.w700, color: p.textPrimary),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        'IT5570 · IT8857 · ISL9238C',
+                        style: AppTheme.mono(context, size: 11.2, color: p.textMuted),
+                      ),
+                      const Spacer(),
+                      StatusPill(label: connText, color: connColor, compact: true),
+                      const SizedBox(width: 12),
+                      Text(
+                        s.timestamp,
+                        style: AppTheme.mono(context, size: 11.2, color: p.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: IndexedStack(
+                    index: _tab,
+                    children: [
+                      MonitorPage(
+                        snapshot: s,
+                        history: _history,
+                        connected: _connected,
+                        busy: _busy,
+                        onToggleEnabled: (en) => _runAction(
+                          () async {
+                            final st = await _api.updateConfig(enabled: en);
+                            if (mounted) setState(() => _snapshot = st);
+                          },
+                          okMsg: en ? '热补丁已启用' : '热补丁已暂停并恢复原厂 EC 状态',
+                        ),
+                        onSelectProfile: (prof) => _runAction(
+                          () async {
+                            final st = await _api.updateConfig(profile: prof);
+                            if (mounted) setState(() => _snapshot = st);
+                          },
+                          okMsg: '已切换档位: $prof',
+                        ),
+                        onApplyCustom: (ma, mv) => _runAction(
+                          () async {
+                            final st = await _api.updateConfig(
+                              profile: 'custom',
+                              targetMa: ma,
+                              vindpmMv: mv,
+                            );
+                            if (mounted) setState(() => _snapshot = st);
+                          },
+                          okMsg: '已应用限流 $ma mA / VINDPM $mv mV',
+                        ),
+                        onEmergencyRevert: () => _runAction(
+                          () async {
+                            final st = await _api.emergencyRevert();
+                            if (mounted) setState(() => _snapshot = st);
+                          },
+                          okMsg: '已执行一键安全回滚 (GPD0=0 / 512mA)',
+                        ),
+                        onResetCap: () => _runAction(
+                          () async {
+                            final st = await _api.resetLearnedCap();
+                            if (mounted) setState(() => _snapshot = st);
+                          },
+                          okMsg: '已重置掉压上限记忆',
+                        ),
+                        onSelectMockScenario: (sc) => _runAction(() async {
+                          final st = await _api.setMockScenario(sc);
+                          if (mounted) setState(() => _snapshot = st);
+                        }),
+                        onLaunchLiveDaemon: () => _launchDaemon(mock: false),
+                        onLaunchMockDaemon: () => _launchDaemon(mock: true),
+                      ),
+                      RegistersPage(
+                        snapshot: s,
+                        diagDump: _diagDump,
+                        connected: _connected,
+                        loadingDiag: _loadingDiag,
+                        onRefreshDiag: _refreshDiag,
+                        onExportReport: () => _runAction(() async {
+                          final path = await _api.exportReport();
+                          _toast('诊断报告已保存: $path');
+                        }),
+                      ),
+                      ServicePage(
+                        snapshot: s,
+                        connected: _connected,
+                        port: _api.port,
+                        autostart: _autostart,
+                        onChangePort: (newPort) {
+                          setState(() {
+                            _api.port = newPort;
+                            _connected = false;
+                            _diagDump = null;
+                          });
+                          _pollOnce(fetchFullHistory: true);
+                          _toast('已切换端口为 $newPort');
+                        },
+                        onLaunchLiveDaemon: () => _launchDaemon(mock: false),
+                        onLaunchMockDaemon: () => _launchDaemon(mock: true),
+                        onShutdownDaemon: () => _runAction(
+                          () async {
+                            await _api.shutdownDaemon();
+                            if (mounted) setState(() => _connected = false);
+                          },
+                          okMsg: '守护进程已恢复 EC 原状并退出',
+                        ),
+                        onStartTest: (dur) => _runAction(
+                          () => _api.startControlledTest(durationS: dur),
+                          okMsg: '已开始 ${dur.round()} 秒受控对比测试',
+                        ),
+                        onAutostartAction: (act) => _runAction(() async {
+                          final msg = await _api.runAutostartHelper(act);
+                          _toast(msg);
+                          await Future<void>.delayed(const Duration(seconds: 2));
+                          await _refreshAutostart();
+                        }),
+                        onRefreshAutostart: _refreshAutostart,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
+  }
+
+  Future<void> _refreshDiag() async {
+    setState(() => _loadingDiag = true);
+    try {
+      final dump = await _api.fetchDiag();
+      if (mounted) setState(() => _diagDump = dump);
+    } catch (e) {
+      _toast('读取寄存器失败: $e');
+    } finally {
+      if (mounted) setState(() => _loadingDiag = false);
+    }
+  }
+
+  Future<void> _refreshAutostart() async {
+    try {
+      final info = await _api.fetchAutostart();
+      if (mounted) setState(() => _autostart = info);
+    } catch (_) {}
+  }
+
+  Future<void> _launchDaemon({required bool mock}) async {
+    try {
+      final msg = await _api.launchLocalDaemon(mock: mock);
+      _toast(msg);
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await _pollOnce(fetchFullHistory: true);
+    } catch (e) {
+      _toast('启动失败: $e');
+    }
   }
 }
