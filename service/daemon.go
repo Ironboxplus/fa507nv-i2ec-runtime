@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -167,17 +168,21 @@ type HotfixDaemon struct {
 	reportsDir   string
 	pollInterval time.Duration
 
-	mu           sync.Mutex
-	startedAt    time.Time
-	config       HotfixConfig
-	ctrl         *HotfixController
-	icID         map[string]any
-	history      []HistoryPoint
-	events       []DaemonEvent
-	lastIT8857At time.Time
-	cachedIT8857 map[string]any
-	latestStatus map[string]any
-	testState    map[string]any
+	mu               sync.Mutex
+	snapMu           sync.RWMutex
+	abortFlag        atomic.Bool
+	startedAt        time.Time
+	config           HotfixConfig
+	ctrl             *HotfixController
+	icID             map[string]any
+	history          []HistoryPoint
+	historySnap      []HistoryPoint
+	events           []DaemonEvent
+	lastIT8857At     time.Time
+	cachedIT8857     map[string]any
+	latestStatus     map[string]any
+	latestStatusJSON []byte
+	testState        map[string]any
 
 	stopCh chan struct{}
 	doneCh chan struct{}
@@ -215,6 +220,7 @@ func NewHotfixDaemon(
 	}
 	d.config = d.loadConfig()
 	d.ctrl = NewHotfixController(bus, d.config.TargetMA, d.config.VindpmMV)
+	d.ctrl.AbortFn = func() bool { return d.abortFlag.Load() }
 	d.ctrl.ACOKWait = time.Duration(d.config.ACOKWaitS * float64(time.Second))
 	if acokPoll > 0 {
 		d.ctrl.ACOKPoll = acokPoll
@@ -319,13 +325,26 @@ func (d *HotfixDaemon) recordEvent(level, msg string) {
 func (d *HotfixDaemon) syncCtrlHistoryLocked(prevLen int) {
 	for _, item := range d.ctrl.History[prevLen:] {
 		lvl := "ok"
-		if strings.Contains(item, "backoff") || strings.Contains(item, "fail") || strings.Contains(item, "no_acok") {
+		if strings.Contains(item, "backoff") || strings.Contains(item, "fail") ||
+			strings.Contains(item, "no_acok") || strings.Contains(item, "fault_tripped") {
 			lvl = "warn"
-		} else if strings.HasPrefix(item, "revert:") || strings.HasPrefix(item, "config_") {
+		} else if strings.HasPrefix(item, "revert:") || strings.HasPrefix(item, "config_") ||
+			strings.HasPrefix(item, "pdo_cap:") || strings.HasPrefix(item, "contract_cap:") ||
+			strings.HasPrefix(item, "clear_") || strings.HasPrefix(item, "ramp_aborted:") {
 			lvl = "info"
 		}
 		d.recordEvent(lvl, item)
 	}
+}
+
+func (d *HotfixDaemon) publishSnapshotLocked() {
+	b, _ := json.Marshal(d.latestStatus)
+	hCopy := make([]HistoryPoint, len(d.history))
+	copy(hCopy, d.history)
+	d.snapMu.Lock()
+	d.latestStatusJSON = b
+	d.historySnap = hCopy
+	d.snapMu.Unlock()
 }
 
 func (d *HotfixDaemon) readBatteryFullLocked() ECBattery {
@@ -392,6 +411,7 @@ func (d *HotfixDaemon) tickOnce() {
 			d.recordEvent("error", "轮询异常: "+err.Error())
 			if d.latestStatus != nil {
 				d.latestStatus["error"] = err.Error()
+				d.publishSnapshotLocked()
 			}
 			return
 		}
@@ -457,13 +477,24 @@ func (d *HotfixDaemon) tickOnce() {
 		"smbus4_paused":          (r030e & 0x02) != 0,
 		"port_b_sink_connected":  ec.PortBSinkConnected(),
 		"hardware_safe_to_patch": ec.HardwareSafeToPatch(),
+		"pdo":                    ec.PDO,
 	}
 
 	ec.SMBus4Paused = (r030e & ECSMBus4PauseBit) != 0
 	cls := ClassifyCharger(ec, chg, d.ctrl.ActiveInjected, d.ctrl.AppliedACL1MA)
+	if d.ctrl.Tripped && !ec.BarrelAC && ec.PDINActive {
+		cls = Classification{
+			Code:   "fault_tripped",
+			Label:  "连续过流/掉电已自动熔断",
+			Detail: fmt.Sprintf("60s 内触发 %d 次保护 (%s)，已停止注入以防充电器反复重启；调低目标电流或点击重置上限后恢复。", d.ctrl.FaultCountRecent(), d.ctrl.TripReason),
+			Tone:   "coral",
+		}
+	}
 	estInputV := 5.0
 	if ec.ActMV >= 4500 && !d.ctrl.ActiveInjected {
 		estInputV = float64(ec.ActMV) / 1000.0
+	} else if ec.PDO.Valid && ec.PDO.MaxMV >= 4500 {
+		estInputV = float64(ec.PDO.MaxMV) / 1000.0
 	} else if pm, ok := FindProfile(d.config.Profile); ok {
 		estInputV = pm.NominalV
 	}
@@ -526,6 +557,10 @@ func (d *HotfixDaemon) tickOnce() {
 			"active_injected": d.ctrl.ActiveInjected,
 			"applied_acl1_ma": d.ctrl.AppliedACL1MA,
 			"learned_cap_ma":  d.ctrl.LearnedCapMA,
+			"fault_count_60s": d.ctrl.FaultCountRecent(),
+			"tripped":         d.ctrl.Tripped,
+			"trip_reason":     d.ctrl.TripReason,
+			"cooldown_s":      d.ctrl.CooldownRemainingS(),
 			"est_input_v":     estInputV,
 			"est_input_w":     estInputW,
 		},
@@ -548,6 +583,7 @@ func (d *HotfixDaemon) tickOnce() {
 		"test_state": copyMap(d.testState),
 		"events":     evCopy,
 	}
+	d.publishSnapshotLocked()
 }
 
 func copyMap(m map[string]any) map[string]any {
@@ -576,6 +612,7 @@ func (d *HotfixDaemon) Start() {
 
 func (d *HotfixDaemon) Stop(reason string) {
 	d.once.Do(func() {
+		d.abortFlag.Store(true)
 		close(d.stopCh)
 		<-d.doneCh
 		d.mu.Lock()
@@ -583,13 +620,17 @@ func (d *HotfixDaemon) Stop(reason string) {
 		prev := len(d.ctrl.History)
 		d.ctrl.Revert(reason)
 		d.syncCtrlHistoryLocked(prev)
+		d.abortFlag.Store(false)
 	})
 }
 
 func (d *HotfixDaemon) GetStatus() map[string]any {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	b, _ := json.Marshal(d.latestStatus)
+	d.snapMu.RLock()
+	b := d.latestStatusJSON
+	d.snapMu.RUnlock()
+	if len(b) == 0 {
+		return map[string]any{}
+	}
 	var out map[string]any
 	_ = json.Unmarshal(b, &out)
 	return out
@@ -602,14 +643,15 @@ func (d *HotfixDaemon) GetHistory(limit int) []HistoryPoint {
 	if limit > 240 {
 		limit = 240
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	start := len(d.history) - limit
+	d.snapMu.RLock()
+	src := d.historySnap
+	start := len(src) - limit
 	if start < 0 {
 		start = 0
 	}
-	out := make([]HistoryPoint, len(d.history)-start)
-	copy(out, d.history[start:])
+	out := make([]HistoryPoint, len(src)-start)
+	copy(out, src[start:])
+	d.snapMu.RUnlock()
 	return out
 }
 
@@ -625,6 +667,12 @@ func (d *HotfixDaemon) GetDiag() map[string]any {
 }
 
 func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error) {
+	if rawEn, ok := body["enabled"]; ok {
+		if b, ok2 := rawEn.(bool); ok2 && !b {
+			d.abortFlag.Store(true)
+			defer d.abortFlag.Store(false)
+		}
+	}
 	d.mu.Lock()
 	prevHist := len(d.ctrl.History)
 
@@ -700,6 +748,7 @@ func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error)
 		d.recordEvent("info", "用户暂停热补丁，已恢复原厂 EC 状态")
 		applyInfo = map[string]any{"applied_now": false, "reverted": true}
 	} else {
+		d.ctrl.ResetFaults()
 		applied, finalMA, ok, _ := d.ctrl.ApplyLiveLimits(d.config.TargetMA, d.config.VindpmMV)
 		d.recordEvent("info", fmt.Sprintf("配置更新: 档位=%s 目标=%dmA VINDPM=%dmV", d.config.Profile, d.config.TargetMA, d.config.VindpmMV))
 		applyInfo = map[string]any{"applied_now": applied, "final_acl1_ma": finalMA, "ramped_ok": ok}
@@ -712,6 +761,8 @@ func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error)
 }
 
 func (d *HotfixDaemon) ActionRevert() map[string]any {
+	d.abortFlag.Store(true)
+	defer d.abortFlag.Store(false)
 	d.mu.Lock()
 	d.config.Enabled = false
 	d.saveConfigLocked()
@@ -943,6 +994,7 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 	d.ctrl.ActiveInjected = false
 	d.ctrl.AppliedACL1MA = 0
 	d.ctrl.LearnedCapMA = nil
+	d.ctrl.ResetFaults()
 	mb.SetScenario(scenario)
 	d.recordEvent("info", "[模拟] 切换充电场景 → "+scenario)
 	d.mu.Unlock()

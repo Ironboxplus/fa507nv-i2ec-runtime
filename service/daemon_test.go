@@ -179,3 +179,152 @@ func TestRecoverStaleSMBus4LockAndClassify(t *testing.T) {
 		t.Fatalf("expected pdin_pending, got %+v", clsPend)
 	}
 }
+
+func TestDecodeECPDOAndCap(t *testing.T) {
+	// SPR PPS APDO 3.3-11.0V / 2.0A (0xC0DC2128): must cap 3800 mA profile to 1800 mA (90%).
+	pps := DecodeECPDO(0xC0, 0xDC, 0x21, 0x28, true)
+	if !pps.Valid || pps.Type != "pps_apdo" || pps.MinMV != 3300 || pps.MaxMV != 11000 || pps.MaxMA != 2000 {
+		t.Fatalf("unexpected PPS APDO decode: %+v", pps)
+	}
+	goal, vg, note := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps}, 3800, 9500)
+	if goal != 1800 || vg != 9500 || note == "" {
+		t.Fatalf("expected 1800mA cap, got goal=%d vg=%d note=%q", goal, vg, note)
+	}
+
+	// SPR PPS 3.3-5.9V / 3.0A (0xC076213C): must cap VINDPM 9500 -> 4900 mV and 3800 -> 2700 mA.
+	pps5 := DecodeECPDO(0xC0, 0x76, 0x21, 0x3C, true)
+	if !pps5.Valid || pps5.MaxMV != 5900 || pps5.MaxMA != 3000 {
+		t.Fatalf("unexpected 5.9V PPS decode: %+v", pps5)
+	}
+	goal5, vg5, _ := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps5}, 3800, 9500)
+	if goal5 != 2700 || vg5 != 4900 {
+		t.Fatalf("expected 2700mA/4900mV, got %d/%d", goal5, vg5)
+	}
+
+	// Fixed 9V / 2.22A (0x0002D0DE).
+	fix := DecodeECPDO(0x00, 0x02, 0xD0, 0xDE, true)
+	if !fix.Valid || fix.Type != "fixed" || fix.MaxMV != 9000 || fix.MaxMA != 2220 {
+		t.Fatalf("unexpected Fixed PDO decode: %+v", fix)
+	}
+
+	// Reserved bit set or non-PD sink must be ignored.
+	if bad := DecodeECPDO(0xC0, 0xDC, 0x21, 0xA8, true); bad.Valid {
+		t.Fatalf("expected reserved bit7 APDO invalid, got %+v", bad)
+	}
+	if nonPD := DecodeECPDO(0xC0, 0xDC, 0x21, 0x28, false); nonPD.Valid {
+		t.Fatalf("expected non-PD sink invalid, got %+v", nonPD)
+	}
+
+	// End-to-end Step() respects 2.0A APDO even with target=3800mA.
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 0
+	bus.Mem[0x0A90], bus.Mem[0x0A91], bus.Mem[0x0A92], bus.Mem[0x0A93] = 0xC0, 0xDC, 0x21, 0x28
+	ctrl := NewHotfixController(bus, 3800, 9500)
+	ctrl.SleepFn = func(time.Duration) {}
+	res, err := ctrl.Step()
+	if err != nil || res.FinalACL1MA != 1800 {
+		t.Fatalf("expected Step capped to 1800mA from PDO, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 0
+	bus.BrownoutMA = 2700 // trips at 2816 mA just like live 00:06:31 log
+
+	ctrl := NewHotfixController(bus, 3800, 9500)
+	ctrl.SleepFn = func(time.Duration) {}
+	ctrl.NowFn = func() time.Time { return now }
+
+	// Fault 1: hits 2816 -> backs off with 256 mA margin to 2304 mA.
+	res1, err := ctrl.Step()
+	if err != nil || res1.Action != "injected_with_backoff" {
+		t.Fatalf("expected backoff on 1st step, got err=%v act=%s", err, res1.Action)
+	}
+	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 2304 {
+		t.Fatalf("expected LearnedCapMA=2304, got %v", ctrl.LearnedCapMA)
+	}
+
+	// Simulate 4 s OCP VBUS drop (< 30 s CapForgetAfter): cap MUST remain latched.
+	bus.Mem[0x1605] = 0xBF // PDIN# inactive
+	bus.Mem[0x0794] = 0x00
+	_, _ = ctrl.Step()
+	now = now.Add(4 * time.Second)
+	_, _ = ctrl.Step()
+	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 2304 {
+		t.Fatalf("OCP hiccup wiped LearnedCapMA! got %v", ctrl.LearnedCapMA)
+	}
+
+	// Reconnect after cooldown: must stay <= 2304 mA without tripping 2700 mA brownout!
+	bus.SetScenario("pps_11v")
+	bus.ACOKDelay = 0
+	bus.BrownoutMA = 2700
+	res2, _ := ctrl.Step()
+	if res2.Action != "injected_and_ramped" || res2.FinalACL1MA != 2304 {
+		t.Fatalf("expected stable ramp to retained 2304mA, got act=%s final=%d", res2.Action, res2.FinalACL1MA)
+	}
+
+	// Force 2 more faults inside 60 s -> circuit breaker MUST trip at 3 faults.
+	now = now.Add(5 * time.Second)
+	bus.ISL[ISLRegInfo2] = 0x0116 // lose ACOK (#2)
+	_, _ = ctrl.Step()
+	now = now.Add(10 * time.Second)
+	bus.SetScenario("pps_11v")
+	bus.ACOKDelay = 0
+	bus.BrownoutMA = 600 // fail at 768 mA (#3)
+	_, _ = ctrl.Step()
+	if !ctrl.Tripped || ctrl.ActiveInjected {
+		t.Fatalf("expected circuit breaker tripped & reverted after 3 faults in 60 s, tripped=%v active=%v", ctrl.Tripped, ctrl.ActiveInjected)
+	}
+	resTrip, _ := ctrl.Step()
+	if resTrip.Action != "fault_tripped" {
+		t.Fatalf("expected fault_tripped action, got %s", resTrip.Action)
+	}
+
+	// Real sustained unplug >= 30 s clears cap and breaker.
+	bus.Mem[0x1605] = 0xBF
+	bus.Mem[0x0794] = 0x00
+	_, _ = ctrl.Step()
+	now = now.Add(31 * time.Second)
+	_, _ = ctrl.Step()
+	if ctrl.Tripped || ctrl.LearnedCapMA != nil {
+		t.Fatalf("expected cap & breaker cleared after 31 s unplug, tripped=%v cap=%v", ctrl.Tripped, ctrl.LearnedCapMA)
+	}
+}
+
+func TestNonBlockingGetStatusDuringRamp(t *testing.T) {
+	bus := NewMockECBus("qc_5v")
+	bus.ACOKDelay = 0
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	daemon, err := NewHotfixDaemon(
+		bus, "mock", "console", "mock", "mock", cfgPath,
+		time.Hour, 10*time.Millisecond, 5*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("NewHotfixDaemon failed: %v", err)
+	}
+	// Hold d.mu like a slow 5 s ramp would; GetStatus/GetHistory must still return immediately.
+	daemon.mu.Lock()
+	done := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		st := daemon.GetStatus()
+		_ = daemon.GetHistory(10)
+		if st["version"] != ServiceVersion {
+			done <- -1
+			return
+		}
+		done <- time.Since(t0)
+	}()
+	select {
+	case dt := <-done:
+		daemon.mu.Unlock()
+		if dt < 0 {
+			t.Fatalf("GetStatus returned bad version snapshot")
+		}
+	case <-time.After(200 * time.Millisecond):
+		daemon.mu.Unlock()
+		t.Fatalf("GetStatus blocked on d.mu during active ramp")
+	}
+}

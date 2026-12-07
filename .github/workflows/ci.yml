@@ -21,6 +21,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache pip wheelhouse
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~\AppData\Local\pip\Cache
+          key: pip-${{ runner.os }}-py312-pytest-v1
+          restore-keys: |
+            pip-${{ runner.os }}-py312-
       - name: Run Python unit & daemon tests
         env:
           PYTHONPATH: src
@@ -54,6 +63,7 @@ jobs:
           assert '127.0.0.1' in svc
           assert 'ctrl.revert' in svc
           assert 'HardMaxMA      = 4500' in go_ctrl
+          assert 'ClampLimitsToPDO' in go_ctrl
           assert 'FA507NVPowerService' in go_win
           print('guard checks passed')
           PY
@@ -69,26 +79,50 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache: false
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~\go\pkg\mod
+            ~\AppData\Local\go-build
+          key: go-svc-${{ runner.os }}-1.23-${{ hashFiles('service/go.mod', 'service/*.go') }}
+          restore-keys: |
+            go-svc-${{ runner.os }}-1.23-
       - name: Tidy & test Go service
         working-directory: service
         run: |
           go mod tidy
           go test -v -race ./...
+      - name: Cache signed PawnIO LpcIO.bin (0.2.12)
+        if: matrix.os == 'windows-latest'
+        id: lpcio-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/pawnio-0.2.12
+          key: pawnio-lpcio-0.2.12-B3896A1C
       - name: Fetch verified signed LpcIO.bin (0.2.12) & build Windows Service EXE
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $zipPath = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12.zip"
-          $extDir = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12"
-          Invoke-WebRequest -Uri "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip" -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
-          $lpc = Get-ChildItem $extDir -Recurse -Filter "LpcIO.bin" | Select-Object -First 1
-          if (-not $lpc) { throw "LpcIO.bin not found in release_0_2_12.zip" }
-          $hash = (Get-FileHash $lpc.FullName -Algorithm SHA256).Hash
+          $cachedBin = ".cache/pawnio-0.2.12/LpcIO.bin"
           $expected = "B3896A1CAB0D808FCA31FE2EBCAE045D59DAC690DA87B17C858BB8DA357EB45E"
+          if (-not (Test-Path $cachedBin)) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12.zip"
+            $extDir = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12"
+            Invoke-WebRequest -Uri "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+            $lpc = Get-ChildItem $extDir -Recurse -Filter "LpcIO.bin" | Select-Object -First 1
+            if (-not $lpc) { throw "LpcIO.bin not found in release_0_2_12.zip" }
+            New-Item -ItemType Directory -Force -Path ".cache/pawnio-0.2.12" | Out-Null
+            Copy-Item $lpc.FullName $cachedBin -Force
+          }
+          $hash = (Get-FileHash $cachedBin -Algorithm SHA256).Hash
           if ($hash -ne $expected) { throw "LpcIO.bin SHA256 mismatch: $hash != $expected" }
-          Copy-Item $lpc.FullName "service/assets/LpcIO.bin" -Force
+          Copy-Item $cachedBin "service/assets/LpcIO.bin" -Force
           New-Item -ItemType Directory -Force -Path "dist/service" | Out-Null
           Push-Location service
           go build -trimpath -ldflags="-s -w" -o "../dist/service/fa507nv_power_service.exe" .
@@ -105,19 +139,29 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Cache PawnIO compiler and headers
+        id: pawn-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/pawn-toolchain
+          key: pawncc-4.1.7152-v1
       - name: Fetch PawnIO compiler and headers
+        if: steps.pawn-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cpio rpm2cpio
           git clone --depth 1 https://github.com/namazso/PawnIO.git "$RUNNER_TEMP/PawnIO"
           git clone --depth 1 https://github.com/namazso/PawnIO.Modules.git "$RUNNER_TEMP/PawnIO.Modules"
+          mkdir -p .cache/pawn-toolchain/include
           rpm2cpio "$RUNNER_TEMP/PawnIO.Modules/_pawn/pawn-4.1.7152-1.el9.x86_64.rpm" | cpio -idm --quiet -D "$RUNNER_TEMP"
-          chmod +x "$RUNNER_TEMP/usr/bin/pawncc"
+          cp "$RUNNER_TEMP/usr/bin/pawncc" .cache/pawn-toolchain/pawncc
+          chmod +x .cache/pawn-toolchain/pawncc
+          cp -r "$RUNNER_TEMP/PawnIO/pawn/include/." .cache/pawn-toolchain/include/
       - name: Compile I2EC module
         run: |
           mkdir -p build
-          "$RUNNER_TEMP/usr/bin/pawncc" src/IT5570I2EC.p \
-            -i"$RUNNER_TEMP/PawnIO/pawn/include" -C64 '-;+' '-(+' '-p'
+          .cache/pawn-toolchain/pawncc src/IT5570I2EC.p \
+            -i.cache/pawn-toolchain/include -C64 '-;+' '-(+' '-p'
           module=$(find . -maxdepth 2 -type f -name 'IT5570I2EC.amx' -print -quit)
           test -n "$module"
           cp "$module" build/IT5570I2EC.amx
@@ -135,6 +179,20 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Cache Dart Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Pub\Cache
+          key: pub-win-${{ hashFiles('app/pubspec.yaml', 'app/pubspec.lock') }}
+          restore-keys: |
+            pub-win-
+      - name: Cache Flutter Windows incremental build
+        uses: actions/cache@v4
+        with:
+          path: app/build/windows
+          key: flutter-win-build-${{ hashFiles('app/pubspec.yaml', 'app/windows/**', 'app/lib/**') }}
+          restore-keys: |
+            flutter-win-build-
       - name: Pub get, analyze, and test
         working-directory: app
         shell: pwsh
@@ -163,6 +221,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache: false
+      - name: Cache packager Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\go\pkg\mod
+            ~\AppData\Local\go-build
+          key: go-pkg-win-1.23-${{ hashFiles('packager/go.mod', 'packager/*.go') }}
+          restore-keys: |
+            go-pkg-win-1.23-
       - name: Test single-EXE packager
         working-directory: packager
         run: go test -v ./...

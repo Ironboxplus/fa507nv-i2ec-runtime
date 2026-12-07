@@ -99,20 +99,39 @@ func QueryWindowsServiceInfo() WinServiceInfo {
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(WinServiceName)
-	if err != nil {
-		return info
+	candidates := []string{WinServiceName, "FA507NVPowerSvc"}
+	var fallback *WinServiceInfo
+	for _, name := range candidates {
+		s, err := m.OpenService(name)
+		if err != nil {
+			continue
+		}
+		cur := WinServiceInfo{
+			Installed:   true,
+			ServiceName: name,
+			DisplayName: WinServiceDisplayName,
+			State:       "Unknown",
+			InstallDir:  DefaultInstallDir(),
+		}
+		if st, err := s.Query(); err == nil {
+			cur.State = serviceStateName(st.State)
+			cur.Running = st.State == svc.Running
+		}
+		if cfg, err := s.Config(); err == nil {
+			cur.BinPath = cfg.BinaryPathName
+			cur.StartType = startTypeName(cfg.StartType)
+		}
+		_ = s.Close()
+		if cur.Running {
+			return cur
+		}
+		if fallback == nil {
+			cp := cur
+			fallback = &cp
+		}
 	}
-	defer s.Close()
-
-	info.Installed = true
-	if st, err := s.Query(); err == nil {
-		info.State = serviceStateName(st.State)
-		info.Running = st.State == svc.Running
-	}
-	if cfg, err := s.Config(); err == nil {
-		info.BinPath = cfg.BinaryPathName
-		info.StartType = startTypeName(cfg.StartType)
+	if fallback != nil {
+		return *fallback
 	}
 	return info
 }
