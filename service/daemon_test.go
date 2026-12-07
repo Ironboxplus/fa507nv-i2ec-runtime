@@ -186,9 +186,15 @@ func TestDecodeECPDOAndCap(t *testing.T) {
 	if !pps.Valid || pps.Type != "pps_apdo" || pps.MinMV != 3300 || pps.MaxMV != 11000 || pps.MaxMA != 2000 {
 		t.Fatalf("unexpected PPS APDO decode: %+v", pps)
 	}
-	goal, vg, note := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps}, 3800, 9500)
+	goal, vg, note := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps}, true, 3800, 9500)
 	if goal != 1800 || vg != 9500 || note == "" {
 		t.Fatalf("expected 1800mA cap, got goal=%d vg=%d note=%q", goal, vg, note)
+	}
+
+	// Non-PD activeInjected must NOT clamp against our own 1500mA soft-start in ActMA.
+	goalQC, vgQC, _ := ClampLimitsToPDO(ECState{PortB: 0x80, State05B7: 2, ActW: 15, ActMV: 5000, ActMA: 1500}, true, 2800, 4440)
+	if goalQC != 2800 || vgQC != 4440 {
+		t.Fatalf("injected soft-start falsely clamped QC 5V: got %d/%d", goalQC, vgQC)
 	}
 
 	// SPR PPS 3.3-5.9V / 3.0A (0xC076213C): must cap VINDPM 9500 -> 4900 mV and 3800 -> 2700 mA.
@@ -196,7 +202,7 @@ func TestDecodeECPDOAndCap(t *testing.T) {
 	if !pps5.Valid || pps5.MaxMV != 5900 || pps5.MaxMA != 3000 {
 		t.Fatalf("unexpected 5.9V PPS decode: %+v", pps5)
 	}
-	goal5, vg5, _ := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps5}, 3800, 9500)
+	goal5, vg5, _ := ClampLimitsToPDO(ECState{PortB: 0xC0, PDO: pps5}, true, 3800, 9500)
 	if goal5 != 2700 || vg5 != 4900 {
 		t.Fatalf("expected 2700mA/4900mV, got %d/%d", goal5, vg5)
 	}
@@ -267,8 +273,12 @@ func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
 
 	// Force 2 more faults inside 60 s -> circuit breaker MUST trip at 3 faults.
 	now = now.Add(5 * time.Second)
+	bus.BrownoutMA = 1000
 	bus.ISL[ISLRegInfo2] = 0x0116 // lose ACOK (#2)
-	_, _ = ctrl.Step()
+	resLost, _ := ctrl.Step()
+	if resLost.Action != "reverted_lost_acok" {
+		t.Fatalf("expected reverted_lost_acok on fault #2, got %s", resLost.Action)
+	}
 	now = now.Add(10 * time.Second)
 	bus.SetScenario("pps_11v")
 	bus.ACOKDelay = 0

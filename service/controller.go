@@ -211,7 +211,9 @@ func DecodeECPDO(b0, b1, b2, b3 uint8, pdSinkActive bool) ECPDO {
 
 // ClampLimitsToPDO ensures we never request above 90% of the active PD PDO's
 // advertised current limit, and never place VINDPM above PDO max_mv - 1000 mV.
-func ClampLimitsToPDO(st ECState, goalMA, vindpmMV int) (int, int, string) {
+// When activeInjected is true, st.ActMV/st.ActMA reflect our own 5V/1500mA soft-start
+// injection (0x05C0..0x05C3), so only the raw EC PDO (0x0A90..0x0A93) is consulted.
+func ClampLimitsToPDO(st ECState, activeInjected bool, goalMA, vindpmMV int) (int, int, string) {
 	note := ""
 	if st.PDO.Valid && st.PDO.MaxMA >= 500 {
 		safeMA := int(float64(st.PDO.MaxMA)*0.90) &^ 3
@@ -234,7 +236,7 @@ func ClampLimitsToPDO(st ECState, goalMA, vindpmMV int) (int, int, string) {
 				vindpmMV = maxV
 			}
 		}
-	} else if st.ActMA >= 1000 && st.State05B7 == 2 && st.ActW > 0 {
+	} else if !activeInjected && st.ActMA >= 1000 && st.State05B7 == 2 && st.ActW > 0 {
 		safeMA := int(float64(st.ActMA)*0.90) &^ 3
 		if safeMA < 512 {
 			safeMA = 512
@@ -870,7 +872,7 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 		c.Revert("unsafe_on_reapply")
 		return false, 0, false, nil
 	}
-	goal, vGuard, pdoNote := ClampLimitsToPDO(st, c.TargetMA, c.VindpmMV)
+	goal, vGuard, pdoNote := ClampLimitsToPDO(st, c.ActiveInjected, c.TargetMA, c.VindpmMV)
 	if pdoNote != "" {
 		c.History = append(c.History, pdoNote)
 	}
@@ -983,7 +985,7 @@ func (c *HotfixController) Step() (StepResult, error) {
 		}
 
 		c.lastInjectAt = c.now()
-		goal, vGuard, pdoNote := ClampLimitsToPDO(st, c.TargetMA, c.VindpmMV)
+		goal, vGuard, pdoNote := ClampLimitsToPDO(st, c.ActiveInjected, c.TargetMA, c.VindpmMV)
 		if pdoNote != "" {
 			c.History = append(c.History, pdoNote)
 		}
