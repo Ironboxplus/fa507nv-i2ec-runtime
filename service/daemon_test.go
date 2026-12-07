@@ -147,8 +147,9 @@ func TestHotfixHTTPDaemonLifecycle(t *testing.T) {
 func TestRecoverStaleSMBus4LockAndClassify(t *testing.T) {
 	bus := NewMockECBus("pps_11v")
 	bus.ACOKDelay = 5 * time.Millisecond
-	// Simulate a leaked bit1 pause lock with unrelated bit6 set by EC.
+	// Simulate a leaked bit1 pause lock with unrelated bit6 set by EC, plus leaked 0x0308 bit3=0.
 	bus.Mem[ECSMBus4PauseAddr] = 0x42
+	bus.Mem[ECPDDevFlagsAddr] = 0x10
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 
 	daemon, err := NewHotfixDaemon(
@@ -164,6 +165,11 @@ func TestRecoverStaleSMBus4LockAndClassify(t *testing.T) {
 	}
 	if got := bus.Mem[ECPDRefreshTimerAddr]; got != ECPDRefreshTicks {
 		t.Fatalf("expected 0x03A3=0x%02x, got 0x%02x", ECPDRefreshTicks, got)
+	}
+	// Note: daemon immediately injected PPS and masked 0x0308 bit3; revert must restore bit3 + bit4.
+	daemon.ctrl.Revert("test_restore")
+	if got := bus.Mem[ECPDDevFlagsAddr]; got != 0x18 {
+		t.Fatalf("expected 0x0308=0x18 (bit3 restored, bit4 preserved), got 0x%02x", got)
 	}
 	st := daemon.GetStatus()
 	if st["interlocks"].(map[string]any)["smbus4_lock_clean"] != true {
@@ -336,5 +342,49 @@ func TestNonBlockingGetStatusDuringRamp(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		daemon.mu.Unlock()
 		t.Fatalf("GetStatus blocked on d.mu during active ramp")
+	}
+}
+
+func TestPPSKeepAliveShieldMasksAndRestores0308(t *testing.T) {
+	// Non-PD QC 5V must leave 0x0308 bit 3 untouched.
+	qcBus := NewMockECBus("qc_5v")
+	qcBus.ACOKDelay = 0
+	qcCtrl := NewHotfixController(qcBus, 1800, 4440)
+	qcCtrl.SleepFn = func(time.Duration) {}
+	if _, err := qcCtrl.Step(); err != nil {
+		t.Fatalf("qc Step error: %v", err)
+	}
+	if qcCtrl.PDReadMasked || (qcBus.Mem[ECPDDevFlagsAddr]&ECIT8857PresentBit) == 0 {
+		t.Fatalf("QC 5V should not mask 0x0308 bit 3: masked=%v r0308=0x%02x", qcCtrl.PDReadMasked, qcBus.Mem[ECPDDevFlagsAddr])
+	}
+
+	// PPS APDO masks 0x0308 bit 3 so 9.5 s tPPSRequest PD_INT# does not clear 0x05BF / GPD0.
+	ppsBus := NewMockECBus("pps_11v")
+	ppsBus.ACOKDelay = 0
+	ppsBus.IT8857[0xB1] = 0x03 // connected PD sink (bit0=1, bit1=1, bit4=0)
+	ppsCtrl := NewHotfixController(ppsBus, 2300, 9500)
+	ppsCtrl.SleepFn = func(time.Duration) {}
+	res, err := ppsCtrl.Step()
+	if err != nil || res.Action != "injected_and_ramped" {
+		t.Fatalf("pps Step failed: err=%v act=%s", err, res.Action)
+	}
+	if !ppsCtrl.PDReadMasked || (ppsBus.Mem[ECPDDevFlagsAddr]&ECIT8857PresentBit) != 0 {
+		t.Fatalf("expected 0x0308 bit 3 masked during PPS: masked=%v r0308=0x%02x", ppsCtrl.PDReadMasked, ppsBus.Mem[ECPDDevFlagsAddr])
+	}
+
+	// Steady holding passes while IT8857 0xB1 remains connected sink.
+	resHold, _ := ppsCtrl.Step()
+	if resHold.Action != "holding" {
+		t.Fatalf("expected holding while PPS sink attached, got %s", resHold.Action)
+	}
+
+	// IT8857 detach / OTG (0x18: bit0=0, bit4=1) must immediately unmask 0x0308 bit 3 and revert!
+	ppsBus.IT8857[0xB1] = 0x18
+	resDet, _ := ppsCtrl.Step()
+	if resDet.Action != "reverted_it8857_detached" || ppsCtrl.PDReadMasked || ppsCtrl.ActiveInjected {
+		t.Fatalf("expected immediate unmask+revert on IT8857 detach, got act=%s masked=%v active=%v", resDet.Action, ppsCtrl.PDReadMasked, ppsCtrl.ActiveInjected)
+	}
+	if (ppsBus.Mem[ECPDDevFlagsAddr] & ECIT8857PresentBit) == 0 {
+		t.Fatalf("expected 0x0308 bit 3 restored, got 0x%02x", ppsBus.Mem[ECPDDevFlagsAddr])
 	}
 }

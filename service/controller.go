@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.0.2"
+	ServiceVersion = "2.0.3"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -20,6 +20,8 @@ const (
 	ECSMBus4PauseBit     uint8  = 0x02
 	ECPDRefreshTimerAddr uint16 = 0x03A3
 	ECPDRefreshTicks     uint8  = 0x0A
+	ECPDDevFlagsAddr     uint16 = 0x0308
+	ECIT8857PresentBit   uint8  = 0x08
 
 	ISL9238Addr8 uint8 = 0x12
 	IT8857Addr8  uint8 = 0x98
@@ -489,6 +491,7 @@ type HotfixController struct {
 	NowFn          func() time.Time
 	AbortFn        func() bool
 	ActiveInjected bool
+	PDReadMasked   bool
 	AppliedACL1MA  int
 	LearnedCapMA   *int
 	Tripped        bool
@@ -714,7 +717,69 @@ func (c *HotfixController) ReadChargerStatus(extra bool) ChargerStatus {
 	return res
 }
 
+func (c *HotfixController) safeToOperate(st ECState) bool {
+	return st.SigOK &&
+		(st.SpCtrl1&0x03) == 0x03 &&
+		(st.IT8857Present || c.PDReadMasked) &&
+		!st.BarrelAC &&
+		!st.ChgDisabled &&
+		st.PDINActive &&
+		st.PortBSinkConnected()
+}
+
+// maskECPDRead clears XRAM[0x0308] bit 3 ONLY while an injected PPS APDO session is
+// active so stock pd_read_entry(0) (0x1BC51) does not call pd_clear_budget() (0x1BE54)
+// and drop GPD0 every ~9.5 s when IT8857 pulses PD_INT# on USB PD 3.0 tPPSRequest
+// keep-alives. pd_state_machine (0x1BE64) does not test 0x0308 bit 3, hardware
+// PU5702/ROLE_RESULT# remain active, and we poll IT8857 0xB1 + PDIN# + ACOK live.
+func (c *HotfixController) maskECPDRead() {
+	if c.PDReadMasked {
+		return
+	}
+	cur, err := c.Bus.Read8(ECPDDevFlagsAddr)
+	if err != nil || (cur&ECIT8857PresentBit) == 0 {
+		return
+	}
+	if err := c.Bus.Write8(ECPDDevFlagsAddr, cur&^ECIT8857PresentBit); err == nil {
+		c.PDReadMasked = true
+		c.History = append(c.History, "pps_keepalive_shield:on(0x0308_bit3=0)")
+	}
+}
+
+func (c *HotfixController) unmaskECPDRead() {
+	if !c.PDReadMasked {
+		return
+	}
+	if cur, err := c.Bus.Read8(ECPDDevFlagsAddr); err == nil {
+		_ = c.Bus.Write8(ECPDDevFlagsAddr, cur|ECIT8857PresentBit)
+	}
+	_ = c.Bus.Write8(ECPDRefreshTimerAddr, ECPDRefreshTicks)
+	c.PDReadMasked = false
+}
+
+// RecoverStaleIT8857Flag restores XRAM[0x0308] bit 3 if a prior process terminated
+// abruptly while PPS keep-alive shielding was active and IT8857 responds on SMBus4.
+func RecoverStaleIT8857Flag(bus ECBus) (bool, uint8, error) {
+	cur, err := bus.Read8(ECPDDevFlagsAddr)
+	if err != nil {
+		return false, 0, err
+	}
+	if (cur & ECIT8857PresentBit) != 0 {
+		return false, cur, nil
+	}
+	if _, _, ok, berr := bus.SMBus4ReadByte(IT8857Addr8, 0xB1); berr != nil || !ok {
+		return false, cur, berr
+	}
+	if err := bus.Write8(ECPDDevFlagsAddr, cur|ECIT8857PresentBit); err != nil {
+		return false, cur, err
+	}
+	_ = bus.Write8(ECPDRefreshTimerAddr, ECPDRefreshTicks)
+	return true, cur, nil
+}
+
 func (c *HotfixController) Revert(reason string) {
+	wasMasked := c.PDReadMasked
+	c.unmaskECPDRead()
 	if c.ActiveInjected {
 		_ = c.Bus.Write8(0x05BF, 0)
 		_ = c.Bus.Write8(0x05C0, 0)
@@ -730,6 +795,8 @@ func (c *HotfixController) Revert(reason string) {
 		_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, 0x0C00)
 		c.AppliedACL1MA = 0
 		c.History = append(c.History, "revert_acl1:"+reason)
+	} else if wasMasked {
+		c.History = append(c.History, "pps_keepalive_shield:off("+reason+")")
 	}
 }
 
@@ -868,7 +935,7 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 		return false, 0, true, nil
 	}
 	st, err := ReadECState(c.Bus)
-	if err != nil || !st.HardwareSafeToPatch() || !st.GPD0 {
+	if err != nil || !c.safeToOperate(st) || !st.GPD0 {
 		c.Revert("unsafe_on_reapply")
 		return false, 0, false, nil
 	}
@@ -889,7 +956,7 @@ func (c *HotfixController) Step() (StepResult, error) {
 	if err != nil {
 		return StepResult{}, err
 	}
-	if !st.HardwareSafeToPatch() {
+	if !c.safeToOperate(st) {
 		now := c.now()
 		if c.ActiveInjected || c.AppliedACL1MA > 0 {
 			// If USB-C dropped right after injection (charger OCP hiccup) without
@@ -943,13 +1010,22 @@ func (c *HotfixController) Step() (StepResult, error) {
 
 	// Case 2: Cut-off PPS or Non-PD (QC/5V) -> inject 15W soft-start via EC native state machine
 	if st.NegW == 0 && st.State05B7 == 0 && !st.GPD0 {
+		isPD := (st.PortB & 0x40) != 0
+		if isPD {
+			c.maskECPDRead()
+		}
 		_ = c.Bus.Write8(0x05C0, uint8((SoftStartMV>>8)&0xFF))
 		_ = c.Bus.Write8(0x05C1, uint8(SoftStartMV&0xFF))
 		_ = c.Bus.Write8(0x05C2, uint8((SoftStartMA>>8)&0xFF))
 		_ = c.Bus.Write8(0x05C3, uint8(SoftStartMA&0xFF))
 		_ = c.Bus.Write8(0x05BF, SoftStartWatts)
 		c.ActiveInjected = true
-		c.History = append(c.History, "inject_soft_start_15w")
+		if isPD {
+			c.History = append(c.History, fmt.Sprintf("inject_soft_start_15w:pdo=%s(%s:%d-%dmV/%dmA)",
+				st.PDO.RawHex, st.PDO.Type, st.PDO.MinMV, st.PDO.MaxMV, st.PDO.MaxMA))
+		} else {
+			c.History = append(c.History, "inject_soft_start_15w")
+		}
 
 		pollDur := c.ACOKPoll
 		if pollDur < 20*time.Millisecond {
@@ -969,7 +1045,7 @@ func (c *HotfixController) Step() (StepResult, error) {
 			c.sleep(pollDur)
 			st2, _ = ReadECState(c.Bus)
 			chg = c.ReadChargerStatus(false)
-			if !st2.HardwareSafeToPatch() {
+			if !c.safeToOperate(st2) {
 				c.Revert("unsafe_during_acok_wait")
 				return StepResult{Action: "aborted_unplugged", EC: st2, Charger: &chg}, nil
 			}
@@ -1051,6 +1127,13 @@ func (c *HotfixController) Step() (StepResult, error) {
 
 	// Steady-state supervision
 	if c.ActiveInjected || c.AppliedACL1MA > 0 {
+		if c.PDReadMasked {
+			b1, _, okB1, _ := c.Bus.SMBus4ReadByte(IT8857Addr8, 0xB1)
+			if !okB1 || (b1&0x01) == 0 || (b1&0x10) != 0 {
+				c.Revert(fmt.Sprintf("it8857_detached_or_otg(0x%02x)", b1))
+				return StepResult{Action: "reverted_it8857_detached", EC: st}, nil
+			}
+		}
 		chg := c.ReadChargerStatus(true)
 		if !chg.ACOK {
 			if c.AppliedACL1MA > 512 {
@@ -1103,8 +1186,8 @@ func (c *HotfixController) ReadDiagnosticDump() map[string]any {
 	v1628, _ := c.Bus.Read8(0x1628)
 	gpios["0x1628"] = fmt.Sprintf("0x%02x", v1628)
 
-	ecFlags := make(map[string]string, 15)
-	for _, a := range []uint16{0x030E, 0x035E, 0x03A3, 0x03B7, 0x03BD, 0x0751, 0x0754, 0x0794, 0x05B1, 0x05B7, 0x05BF, 0x0A90, 0x0A91, 0x0A92, 0x0A93} {
+	ecFlags := make(map[string]string, 16)
+	for _, a := range []uint16{0x0308, 0x030E, 0x035E, 0x03A3, 0x03B7, 0x03BD, 0x0751, 0x0754, 0x0794, 0x05B1, 0x05B7, 0x05BF, 0x0A90, 0x0A91, 0x0A92, 0x0A93} {
 		v, _ := c.Bus.Read8(a)
 		ecFlags[fmt.Sprintf("0x%04x", a)] = fmt.Sprintf("0x%02x", v)
 	}

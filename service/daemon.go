@@ -235,6 +235,12 @@ func NewHotfixDaemon(
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
+	if recPD, raw0308, perr := RecoverStaleIT8857Flag(bus); perr == nil && recPD {
+		d.recordEvent("warn", fmt.Sprintf("检测到残留 PD 读屏蔽位 (0x0308=0x%02x bit3=0)，已自动恢复并触发 EC PD 刷新", raw0308))
+		if mode == "live" {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
 
 	ok, mfr, dev, err := d.ctrl.VerifyChargerIC()
 	if err != nil {
@@ -456,7 +462,7 @@ func (d *HotfixDaemon) tickOnce() {
 		"gpd0":                   ec.GPD0,
 		"pdin_active":            ec.PDINActive,
 		"pd_int_high":            ec.PDIntHigh,
-		"it8857_present":         ec.IT8857Present,
+		"it8857_present":         ec.IT8857Present || d.ctrl.PDReadMasked,
 		"barrel_ac":              ec.BarrelAC,
 		"chg_disabled":           ec.ChgDisabled,
 		"port_b":                 ec.PortB,
@@ -476,7 +482,7 @@ func (d *HotfixDaemon) tickOnce() {
 		"r160a_hex":              fmt.Sprintf("0x%02x", r160a),
 		"smbus4_paused":          (r030e & 0x02) != 0,
 		"port_b_sink_connected":  ec.PortBSinkConnected(),
-		"hardware_safe_to_patch": ec.HardwareSafeToPatch(),
+		"hardware_safe_to_patch": d.ctrl.safeToOperate(ec),
 		"pdo":                    ec.PDO,
 	}
 
@@ -555,6 +561,7 @@ func (d *HotfixDaemon) tickOnce() {
 		"config": d.config,
 		"controller": map[string]any{
 			"active_injected": d.ctrl.ActiveInjected,
+			"pd_read_masked":  d.ctrl.PDReadMasked,
 			"applied_acl1_ma": d.ctrl.AppliedACL1MA,
 			"learned_cap_ma":  d.ctrl.LearnedCapMA,
 			"fault_count_60s": d.ctrl.FaultCountRecent(),
@@ -573,7 +580,7 @@ func (d *HotfixDaemon) tickOnce() {
 			"h2ram_signature":   ec.SigOK,
 			"i2ec_rw":           (ec.SpCtrl1 & 0x03) == 0x03,
 			"isl9238c_id":       d.icID["ok"] == true,
-			"it8857_present":    ec.IT8857Present,
+			"it8857_present":    ec.IT8857Present || d.ctrl.PDReadMasked,
 			"no_barrel_ac":      !ec.BarrelAC,
 			"not_sourcing_otg":  (ec.PortB & 0x08) == 0,
 			"pdin_active":       ec.PDINActive,
@@ -991,6 +998,7 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 		return nil, fmt.Errorf("unsupported scenario: %s", scenario)
 	}
 	d.mu.Lock()
+	d.ctrl.unmaskECPDRead()
 	d.ctrl.ActiveInjected = false
 	d.ctrl.AppliedACL1MA = 0
 	d.ctrl.LearnedCapMA = nil
