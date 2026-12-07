@@ -72,33 +72,35 @@ class _TelemetryChartCardState extends State<TelemetryChartCard> {
           if (hovered != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
-                children: [
-                  Text(
-                    _hoverIdx != null ? '悬停 ${hovered.ts}' : '最新 ${hovered.ts}',
-                    style: AppTheme.mono(context, size: 11.5, color: p.textMuted),
-                  ),
-                  const SizedBox(width: 14),
-                  Text(
-                    '净功率 ${hovered.netW >= 0 ? '+' : ''}${hovered.netW.toStringAsFixed(2)} W (${hovered.currentMa >= 0 ? '+' : ''}${hovered.currentMa} mA)',
-                    style: AppTheme.mono(
-                      context,
-                      size: 11.8,
-                      weight: FontWeight.w600,
-                      color: hovered.netW >= 0 ? p.emerald : p.coral,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Wrap(
+                  spacing: 14,
+                  runSpacing: 4,
+                  children: [
+                    Text(
+                      _hoverIdx != null ? '悬停 ${hovered.ts}' : '最新 ${hovered.ts}',
+                      style: AppTheme.mono(context, size: 11.5, color: p.textMuted),
                     ),
-                  ),
-                  const SizedBox(width: 14),
-                  Text(
-                    'Vbat ${hovered.voltageMv} mV',
-                    style: AppTheme.mono(context, size: 11.8, color: p.cyan),
-                  ),
-                  const SizedBox(width: 14),
-                  Text(
-                    'ACL1 ${hovered.acl1Ma} mA${hovered.acok ? ' · ACOK' : ''}',
-                    style: AppTheme.mono(context, size: 11.8, color: p.amber),
-                  ),
-                ],
+                    Text(
+                      '净功率 ${hovered.netW >= 0 ? '+' : ''}${hovered.netW.toStringAsFixed(2)} W (${hovered.currentMa >= 0 ? '+' : ''}${hovered.currentMa} mA)',
+                      style: AppTheme.mono(
+                        context,
+                        size: 11.8,
+                        weight: FontWeight.w600,
+                        color: hovered.netW >= 0 ? p.emerald : p.coral,
+                      ),
+                    ),
+                    Text(
+                      'Vbat ${hovered.voltageMv} mV',
+                      style: AppTheme.mono(context, size: 11.8, color: p.cyan),
+                    ),
+                    Text(
+                      'ACL1 ${hovered.acl1Ma} mA${hovered.acok ? ' · ACOK' : ''}',
+                      style: AppTheme.mono(context, size: 11.8, color: p.amber),
+                    ),
+                  ],
+                ),
               ),
             ),
           SizedBox(

@@ -59,11 +59,11 @@ class K50Section extends StatelessWidget {
                   ],
                 ),
               ),
-              if (trailing != null) trailing!,
+              ?trailing,
             ],
           ),
           const SizedBox(height: 12),
-          if (child != null) child!,
+          ?child,
           ...children,
         ],
       ),
@@ -105,6 +105,7 @@ class ValueRow extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Expanded(
+            flex: 5,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -120,12 +121,16 @@ class ValueRow extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(width: 12),
-          SelectableText(
-            value,
-            style: mono
-                ? AppTheme.mono(context, size: 12.5, weight: FontWeight.w600, color: valueColor ?? p.textPrimary)
-                : TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: valueColor ?? p.textPrimary),
+          const SizedBox(width: 10),
+          Flexible(
+            flex: 6,
+            child: SelectableText(
+              value,
+              textAlign: TextAlign.right,
+              style: mono
+                  ? AppTheme.mono(context, size: 12.5, weight: FontWeight.w600, color: valueColor ?? p.textPrimary)
+                  : TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: valueColor ?? p.textPrimary),
+            ),
           ),
         ],
       ),
