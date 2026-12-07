@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -41,6 +41,8 @@ jobs:
           bridge = Path('src/i2ec_lpcio_bridge.py').read_text(encoding='utf-8')
           hotfix = Path('src/fa507nv_pd_hotfix.py').read_text(encoding='utf-8')
           svc = Path('src/hotfix_service.py').read_text(encoding='utf-8')
+          go_ctrl = Path('service/controller.go').read_text(encoding='utf-8')
+          go_win = Path('service/winservice_windows.go').read_text(encoding='utf-8')
           assert '--write-gpd0' in text
           assert 'I2EC is not read-write' in text
           assert 'readback mismatch' in text
@@ -51,8 +53,53 @@ jobs:
           assert 'finally:' in hotfix
           assert '127.0.0.1' in svc
           assert 'ctrl.revert' in svc
+          assert 'HardMaxMA      = 4500' in go_ctrl
+          assert 'FA507NVPowerService' in go_win
           print('guard checks passed')
           PY
+
+  go-service:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Tidy & test Go service
+        working-directory: service
+        run: |
+          go mod tidy
+          go test -v -race ./...
+      - name: Fetch verified signed LpcIO.bin (0.2.12) & build Windows Service EXE
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12.zip"
+          $extDir = Join-Path $env:RUNNER_TEMP "pawnio-modules-0.2.12"
+          Invoke-WebRequest -Uri "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+          $lpc = Get-ChildItem $extDir -Recurse -Filter "LpcIO.bin" | Select-Object -First 1
+          if (-not $lpc) { throw "LpcIO.bin not found in release_0_2_12.zip" }
+          $hash = (Get-FileHash $lpc.FullName -Algorithm SHA256).Hash
+          $expected = "B3896A1CAB0D808FCA31FE2EBCAE045D59DAC690DA87B17C858BB8DA357EB45E"
+          if ($hash -ne $expected) { throw "LpcIO.bin SHA256 mismatch: $hash != $expected" }
+          Copy-Item $lpc.FullName "service/assets/LpcIO.bin" -Force
+          New-Item -ItemType Directory -Force -Path "dist/service" | Out-Null
+          Push-Location service
+          go build -trimpath -ldflags="-s -w" -o "../dist/service/fa507nv_power_service.exe" .
+          Pop-Location
+          & "dist/service/fa507nv_power_service.exe" version
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
+        with:
+          name: fa507nv-power-service-windows-x64
+          path: dist/service/fa507nv_power_service.exe
+          retention-days: 14
 
   pawn-module:
     runs-on: ubuntu-24.04
@@ -84,19 +131,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check if Flutter app exists
-        id: check_app
-        shell: pwsh
-        run: |
-          $has = Test-Path "app/pubspec.yaml"
-          "exists=$($has.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - uses: subosito/flutter-action@v2
-        if: steps.check_app.outputs.exists == 'true'
         with:
           channel: stable
           cache: true
       - name: Pub get, analyze, and test
-        if: steps.check_app.outputs.exists == 'true'
         working-directory: app
         shell: pwsh
         run: |
@@ -107,28 +146,11 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
       - name: Build Windows x64 Release
-        if: steps.check_app.outputs.exists == 'true'
         working-directory: app
         shell: pwsh
         run: flutter build windows --release
-      - name: Package portable Windows bundle
-        if: steps.check_app.outputs.exists == 'true'
-        shell: pwsh
-        run: |
-          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $stage = "dist/fa507nv-power-console-$shortSha"
-          New-Item -ItemType Directory -Force -Path "$stage/backend" | Out-Null
-          Copy-Item "app/build/windows/x64/runner/Release/*" $stage -Recurse -Force
-          foreach ($f in @("probe_ec_i2ec_d2.py","inspect_pd_charger.py","fa507nv_pd_hotfix.py","hotfix_service.py","install_autostart.py")) {
-            Copy-Item "src/$f" "$stage/backend/$f" -Force
-          }
-          if (Test-Path "src/launch_ui.py") { Copy-Item "src/launch_ui.py" "$stage/launch_ui.py" -Force }
-          Copy-Item "README.md" "$stage/README.md" -Force
-          New-Item -ItemType Directory -Force -Path "dist/out" | Out-Null
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/out/fa507nv-power-console-windows-x64-$shortSha.zip" -Force
       - uses: actions/upload-artifact@v4
-        if: steps.check_app.outputs.exists == 'true'
         with:
-          name: fa507nv-power-console-windows-x64
-          path: dist/out/*.zip
-          retention-days: 14
+          name: fa507nv-flutter-release-raw
+          path: app/build/windows/x64/runner/Release
+          retention-days: 2
