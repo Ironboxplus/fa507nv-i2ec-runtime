@@ -1,0 +1,19 @@
+name: fa507nv_charge_ui
+description: "ASUS TUF FA507NV USB-C Power Console (IT5570 Depth-2 I2EC + ISL9238C runtime hotfix UI)."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ">=5.0.0 <7.0.0"
+
+flutter:
+  uses-material-design: true
