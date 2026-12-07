@@ -7,7 +7,8 @@ class K50Section extends StatelessWidget {
   const K50Section({
     super.key,
     required this.title,
-    required this.children,
+    this.child,
+    this.children = const <Widget>[],
     this.subtitle,
     this.trailing,
     this.padding = const EdgeInsets.all(16),
@@ -16,6 +17,7 @@ class K50Section extends StatelessWidget {
   final String title;
   final String? subtitle;
   final Widget? trailing;
+  final Widget? child;
   final List<Widget> children;
   final EdgeInsets padding;
 
@@ -61,6 +63,7 @@ class K50Section extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
+          if (child != null) child!,
           ...children,
         ],
       ),
