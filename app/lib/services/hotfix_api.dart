@@ -6,13 +6,19 @@ import '../models/telemetry.dart';
 class HotfixApiClient {
   HotfixApiClient({this.host = '127.0.0.1', this.port = 18787});
 
+  static const serviceName = 'FA507NVPowerService';
+
   String host;
   int port;
 
   Uri _uri(String path, [Map<String, String>? query]) =>
       Uri(scheme: 'http', host: host, port: port, path: path, queryParameters: query);
 
-  Future<Map<String, dynamic>> _getJson(String path, {Map<String, String>? query, Duration timeout = const Duration(seconds: 2)}) async {
+  Future<Map<String, dynamic>> _getJson(
+    String path, {
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final req = await client.getUrl(_uri(path, query)).timeout(timeout);
@@ -76,9 +82,9 @@ class HotfixApiClient {
   Future<Map<String, dynamic>> fetchDiag() =>
       _getJson('/api/diag', timeout: const Duration(seconds: 5));
 
-  Future<AutostartInfo> fetchAutostart() async {
-    final json = await _getJson('/api/service/autostart', timeout: const Duration(seconds: 4));
-    return AutostartInfo.fromJson(json);
+  Future<WindowsServiceInfo> fetchServiceInfoRemote() async {
+    final json = await _getJson('/api/service/info', timeout: const Duration(seconds: 3));
+    return WindowsServiceInfo.fromJson(json);
   }
 
   Future<PowerStatusSnapshot> updateConfig({
@@ -126,74 +132,133 @@ class HotfixApiClient {
     await _postJson('/api/action/shutdown', {});
   }
 
-  /// Locate sibling `backend/` or repo `src/` Python helper scripts relative to executable or CWD.
-  static File? findBackendScript(String filename) {
+  /// Locate bundled standalone `fa507nv_power_service.exe` (works inside single-EXE bundle & installed ProgramData).
+  static File? findServiceExe() {
     final exeDir = File(Platform.resolvedExecutable).parent;
     final cwd = Directory.current;
-    final candidates = <Directory>[
-      Directory('${exeDir.path}${Platform.pathSeparator}backend'),
-      exeDir,
-      Directory('${exeDir.parent.path}${Platform.pathSeparator}src'),
-      Directory('${cwd.path}${Platform.pathSeparator}backend'),
-      Directory('${cwd.path}${Platform.pathSeparator}src'),
-      Directory('${cwd.parent.path}${Platform.pathSeparator}src'),
-      Directory('${cwd.parent.path}${Platform.pathSeparator}backend'),
+    final sep = Platform.pathSeparator;
+    final programData = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
+    final candidates = <String>[
+      '${exeDir.path}${sep}service${sep}fa507nv_power_service.exe',
+      '${exeDir.path}${sep}fa507nv_power_service.exe',
+      '${cwd.path}${sep}service${sep}fa507nv_power_service.exe',
+      '${cwd.path}${sep}fa507nv_power_service.exe',
+      '${cwd.parent.path}${sep}dist${sep}service${sep}fa507nv_power_service.exe',
+      '$programData${sep}FA507NVPowerConsole${sep}fa507nv_power_service.exe',
     ];
-    for (final dir in candidates) {
-      final f = File('${dir.path}${Platform.pathSeparator}$filename');
+    for (final p in candidates) {
+      final f = File(p);
       if (f.existsSync()) return f;
     }
     return null;
   }
 
-  /// Launch `hotfix_service.py` (elevated via UAC for live mode, normal windowless for mock mode).
-  Future<String> launchLocalDaemon({required bool mock}) async {
+  /// Query Windows SCM directly via `sc.exe` (requires ZERO UAC and works even when service is stopped).
+  Future<WindowsServiceInfo> queryWindowsServiceLocal() async {
     if (!Platform.isWindows) {
-      return '仅 Windows 支持一键启动本地守护进程';
+      return WindowsServiceInfo.unknown;
     }
-    final script = findBackendScript('hotfix_service.py');
-    if (script == null) {
-      return '未找到 backend/hotfix_service.py，请将它放在程序同级 backend 目录';
-    }
-    if (mock) {
-      await Process.start(
-        'python',
-        [script.path, '--mode', 'mock', '--port', '$port'],
-        workingDirectory: script.parent.path,
-        mode: ProcessStartMode.detached,
+    try {
+      final q = await Process.run('sc.exe', ['query', serviceName]);
+      if (q.exitCode != 0) {
+        return const WindowsServiceInfo(
+          serviceName: serviceName,
+          displayName: 'FA507NV USB-C Power Service',
+          installed: false,
+          running: false,
+          state: 'NotInstalled',
+        );
+      }
+      final out = q.stdout.toString();
+      var state = 'Stopped';
+      if (out.contains('RUNNING') || out.contains('4  ')) {
+        state = 'Running';
+      } else if (out.contains('START_PENDING') || out.contains('2  ')) {
+        state = 'StartPending';
+      } else if (out.contains('STOP_PENDING') || out.contains('3  ')) {
+        state = 'StopPending';
+      }
+
+      var binPath = '';
+      var startType = '';
+      final qc = await Process.run('sc.exe', ['qc', serviceName]);
+      if (qc.exitCode == 0) {
+        final qcText = qc.stdout.toString();
+        final binMatch = RegExp(r'BINARY_PATH_NAME\s*:\s*(.+)').firstMatch(qcText);
+        if (binMatch != null) binPath = binMatch.group(1)!.trim();
+        final stMatch = RegExp(r'START_TYPE\s*:\s*\d+\s+(\S+)').firstMatch(qcText);
+        if (stMatch != null) {
+          final raw = stMatch.group(1)!.trim();
+          startType = raw.contains('AUTO') ? 'Automatic' : (raw.contains('DEMAND') ? 'Manual' : raw);
+        }
+      }
+      return WindowsServiceInfo(
+        serviceName: serviceName,
+        displayName: 'FA507NV USB-C Power Service',
+        installed: true,
+        running: state == 'Running',
+        state: state,
+        startType: startType,
+        binPath: binPath,
       );
-      return '已启动模拟守护进程 (127.0.0.1:$port)';
+    } catch (_) {
+      return WindowsServiceInfo.unknown;
     }
-    final psScript = script.path.replaceAll("'", "''");
-    final workDir = script.parent.path.replaceAll("'", "''");
-    await Process.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      "Start-Process -FilePath 'pythonw' -ArgumentList '\"$psScript\" --mode live --no-elevate --port $port' -WorkingDirectory '$workDir' -Verb RunAs -WindowStyle Hidden",
-    ]);
-    return '已请求 UAC 启动提权守护进程，请点击允许';
   }
 
-  /// Run `install_autostart.py <action>` elevated via UAC.
-  Future<String> runAutostartHelper(String action) async {
+  /// Invoke `fa507nv_power_service.exe <action>` elevated via UAC and wait for completion.
+  Future<String> manageWindowsService(String action) async {
     if (!Platform.isWindows) {
-      return '仅 Windows 支持计划任务自启';
+      return '仅 Windows 支持系统服务管理';
     }
-    const allowed = {'install', 'uninstall', 'start', 'stop'};
+    const allowed = {'install', 'uninstall', 'start', 'stop', 'restart'};
     if (!allowed.contains(action)) {
-      throw ArgumentError('Unsupported action: $action');
+      throw ArgumentError('Unsupported service action: $action');
     }
-    final script = findBackendScript('install_autostart.py');
-    if (script == null) {
-      return '未找到 backend/install_autostart.py';
+    final exe = findServiceExe();
+    if (exe == null) {
+      return '未找到 fa507nv_power_service.exe（请确认使用完整单文件版或将其放在 service 目录）';
     }
-    final psScript = script.path.replaceAll("'", "''");
-    final workDir = script.parent.path.replaceAll("'", "''");
-    await Process.run('powershell', [
+    final psExe = exe.path.replaceAll("'", "''");
+    final workDir = exe.parent.path.replaceAll("'", "''");
+    final argStr = action == 'install' ? '$action --port $port' : action;
+    final res = await Process.run('powershell', [
       '-NoProfile',
       '-Command',
-      "Start-Process -FilePath 'python' -ArgumentList '\"$psScript\" $action --port $port --no-pause' -WorkingDirectory '$workDir' -Verb RunAs -WindowStyle Hidden",
+      "\$p = Start-Process -FilePath '$psExe' -ArgumentList '$argStr' -WorkingDirectory '$workDir' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit \$p.ExitCode",
     ]);
-    return '已请求执行计划任务操作: $action';
+    if (res.exitCode != 0) {
+      final err = res.stderr.toString().trim();
+      if (err.contains('canceled') || err.contains('取消')) {
+        return '已取消 UAC 授权';
+      }
+      return '服务操作 $action 返回退出码 ${res.exitCode}（可查看 C:\\ProgramData\\FA507NVPowerConsole\\service.log）';
+    }
+    final labels = <String, String>{
+      'install': '已安装并启动系统服务 $serviceName（开机自动运行，无需 UAC）',
+      'uninstall': '已停止并卸载系统服务 $serviceName',
+      'start': '已启动系统服务 $serviceName',
+      'stop': '已停止系统服务 $serviceName（EC 已自动恢复原厂状态）',
+      'restart': '已重启系统服务 $serviceName',
+    };
+    return labels[action] ?? '操作完成: $action';
+  }
+
+  /// Launch bundled service binary in unprivileged mock mode (zero UAC, zero Python).
+  Future<String> launchMockService() async {
+    if (!Platform.isWindows) {
+      return '仅 Windows 支持一键启动模拟后端';
+    }
+    final exe = findServiceExe();
+    if (exe == null) {
+      return '未找到 fa507nv_power_service.exe';
+    }
+    await Process.start(
+      exe.path,
+      ['run', '--mode', 'mock', '--port', '$port'],
+      workingDirectory: exe.parent.path,
+      mode: ProcessStartMode.detached,
+    );
+    return '已启动内置模拟后端 (127.0.0.1:$port · 无需 UAC)';
   }
 }

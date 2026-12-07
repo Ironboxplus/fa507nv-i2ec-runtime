@@ -215,21 +215,61 @@ class TestRunState {
       );
 }
 
-class AutostartInfo {
-  const AutostartInfo({
+class WindowsServiceInfo {
+  const WindowsServiceInfo({
+    required this.serviceName,
+    required this.displayName,
     required this.installed,
+    required this.running,
     required this.state,
-    required this.taskName,
+    this.startType = '',
+    this.binPath = '',
+    this.installDir = r'C:\ProgramData\FA507NVPowerConsole',
   });
 
+  final String serviceName;
+  final String displayName;
   final bool installed;
+  final bool running;
   final String state;
-  final String taskName;
+  final String startType;
+  final String binPath;
+  final String installDir;
 
-  factory AutostartInfo.fromJson(Map<String, dynamic> j) => AutostartInfo(
+  static const unknown = WindowsServiceInfo(
+    serviceName: 'FA507NVPowerService',
+    displayName: 'FA507NV USB-C Power Service',
+    installed: false,
+    running: false,
+    state: 'Unknown',
+  );
+
+  String get stateLabel {
+    switch (state) {
+      case 'Running':
+        return '运行中';
+      case 'Stopped':
+        return '已停止';
+      case 'StartPending':
+        return '启动中';
+      case 'StopPending':
+        return '停止中';
+      case 'NotInstalled':
+        return '未安装';
+      default:
+        return state;
+    }
+  }
+
+  factory WindowsServiceInfo.fromJson(Map<String, dynamic> j) => WindowsServiceInfo(
+        serviceName: (j['service_name'] ?? j['task_name'] ?? 'FA507NVPowerService').toString(),
+        displayName: (j['display_name'] ?? 'FA507NV USB-C Power Service').toString(),
         installed: j['installed'] == true,
-        state: (j['state'] ?? 'unknown').toString(),
-        taskName: (j['task_name'] ?? 'FA507NV_USB_C_Hotfix_Daemon').toString(),
+        running: j['running'] == true || (j['state']?.toString() == 'Running'),
+        state: (j['state'] ?? 'Unknown').toString(),
+        startType: (j['start_type'] ?? '').toString(),
+        binPath: (j['bin_path'] ?? '').toString(),
+        installDir: (j['install_dir'] ?? r'C:\ProgramData\FA507NVPowerConsole').toString(),
       );
 }
 
@@ -237,6 +277,7 @@ class PowerStatusSnapshot {
   const PowerStatusSnapshot({
     required this.version,
     required this.mode,
+    required this.runtimeKind,
     required this.mockScenario,
     required this.isAdmin,
     required this.timestamp,
@@ -246,6 +287,8 @@ class PowerStatusSnapshot {
     required this.mfrId,
     required this.devId,
     required this.icIdOk,
+    required this.pawnioDll,
+    required this.pawnioModule,
     required this.config,
     required this.activeInjected,
     required this.appliedAcl1Ma,
@@ -265,6 +308,7 @@ class PowerStatusSnapshot {
 
   final String version;
   final String mode;
+  final String runtimeKind;
   final String? mockScenario;
   final bool isAdmin;
   final String timestamp;
@@ -274,6 +318,8 @@ class PowerStatusSnapshot {
   final String mfrId;
   final String devId;
   final bool icIdOk;
+  final String pawnioDll;
+  final String pawnioModule;
   final HotfixConfig config;
   final bool activeInjected;
   final int appliedAcl1Ma;
@@ -328,6 +374,7 @@ class PowerStatusSnapshot {
 
   factory PowerStatusSnapshot.fromJson(Map<String, dynamic> j) {
     final ic = _asMap(j['isl9238c_id']);
+    final pawn = _asMap(j['pawnio']);
     final ctrl = _asMap(j['controller']);
     final rawInterlocks = _asMap(j['interlocks']);
     final interlocks = <String, bool>{
@@ -342,8 +389,9 @@ class PowerStatusSnapshot {
             .toList();
     final rawEvents = (j['events'] as List?) ?? const [];
     return PowerStatusSnapshot(
-      version: (j['version'] ?? '1.0.0').toString(),
+      version: (j['version'] ?? '2.0.0').toString(),
       mode: (j['mode'] ?? 'live').toString(),
+      runtimeKind: (j['runtime_kind'] ?? 'console').toString(),
       mockScenario: j['mock_scenario']?.toString(),
       isAdmin: j['is_admin'] == true,
       timestamp: (j['timestamp'] ?? '').toString(),
@@ -353,6 +401,8 @@ class PowerStatusSnapshot {
       mfrId: (ic['mfr'] ?? '—').toString(),
       devId: (ic['dev'] ?? '—').toString(),
       icIdOk: ic['ok'] == true,
+      pawnioDll: (pawn['dll'] ?? '—').toString(),
+      pawnioModule: (pawn['module'] ?? '—').toString(),
       config: HotfixConfig.fromJson(_asMap(j['config'])),
       activeInjected: ctrl['active_injected'] == true,
       appliedAcl1Ma: _asInt(ctrl['applied_acl1_ma'], 0),
@@ -376,8 +426,9 @@ class PowerStatusSnapshot {
 
   /// Replay sample grounded in actual FA507NV.318 live QC 2800mA capture (`hotfix-qc-2800.json`).
   static PowerStatusSnapshot sampleCapturedQc() => PowerStatusSnapshot(
-        version: '1.0.0',
+        version: '2.0.0',
         mode: 'replay',
+        runtimeKind: 'offline_preview',
         mockScenario: 'captured_qc_2800ma',
         isAdmin: false,
         timestamp: '2026-12-07 20:59:04 (实机录屏回放)',
@@ -387,6 +438,8 @@ class PowerStatusSnapshot {
         mfrId: '0x0049',
         devId: '0x000c',
         icIdOk: true,
+        pawnioDll: r'C:\Program Files\PawnIO\PawnIOLib.dll',
+        pawnioModule: 'embedded:LpcIO.bin',
         config: const HotfixConfig(
           enabled: true,
           profile: '5v-3a',

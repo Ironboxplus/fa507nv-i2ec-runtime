@@ -8,29 +8,29 @@ class ServicePage extends StatefulWidget {
   const ServicePage({
     super.key,
     required this.snapshot,
+    required this.serviceInfo,
     required this.connected,
+    required this.busy,
     required this.port,
-    required this.autostart,
     required this.onChangePort,
-    required this.onLaunchLiveDaemon,
-    required this.onLaunchMockDaemon,
+    required this.onServiceAction,
+    required this.onRefreshService,
+    required this.onLaunchMock,
     required this.onShutdownDaemon,
     required this.onStartTest,
-    required this.onAutostartAction,
-    required this.onRefreshAutostart,
   });
 
   final PowerStatusSnapshot snapshot;
+  final WindowsServiceInfo serviceInfo;
   final bool connected;
+  final bool busy;
   final int port;
-  final AutostartInfo? autostart;
   final ValueChanged<int> onChangePort;
-  final VoidCallback onLaunchLiveDaemon;
-  final VoidCallback onLaunchMockDaemon;
+  final ValueChanged<String> onServiceAction;
+  final VoidCallback onRefreshService;
+  final VoidCallback onLaunchMock;
   final VoidCallback onShutdownDaemon;
   final ValueChanged<double> onStartTest;
-  final ValueChanged<String> onAutostartAction;
-  final VoidCallback onRefreshAutostart;
 
   @override
   State<ServicePage> createState() => _ServicePageState();
@@ -56,8 +56,12 @@ class _ServicePageState extends State<ServicePage> {
   Widget build(BuildContext context) {
     final p = AppTheme.paletteOf(context);
     final s = widget.snapshot;
+    final svc = widget.serviceInfo;
     final ts = s.testState;
-    final auto = widget.autostart;
+
+    final svcColor = svc.running
+        ? p.emerald
+        : (svc.installed ? p.amber : p.slate);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
@@ -65,22 +69,96 @@ class _ServicePageState extends State<ServicePage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            '后台守护 · 受控测试 · 运行日志',
+            'Windows 系统服务 · 受控测试 · 运行日志',
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: p.textPrimary),
           ),
           const SizedBox(height: 2),
           Text(
-            '仅绑定本机回环 127.0.0.1 · 免 UAC 开机自启基于 Windows 计划任务 (HighestAvailable)',
+            '独立原生服务 FA507NVPowerService（LocalSystem 开机自启、零 Python、内置签名 LpcIO.bin）· 仅监听 127.0.0.1',
             style: TextStyle(fontSize: 12, color: p.textMuted),
           ),
           const SizedBox(height: 16),
           LayoutBuilder(
             builder: (context, constraints) {
-              final daemonCard = K50Section(
-                title: '本地守护进程连接',
+              final svcCard = K50Section(
+                title: 'Windows 系统服务管理',
+                subtitle: '服务安装到 C:\\ProgramData\\FA507NVPowerConsole\\，移动或删除单文件 EXE 后仍持续运行',
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    StatusPill(label: svc.stateLabel, color: svcColor, compact: true),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: '刷新服务状态',
+                      onPressed: widget.onRefreshService,
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                    ),
+                  ],
+                ),
+                children: [
+                  ValueRow(label: '服务名称 (SCM)', value: svc.serviceName),
+                  ValueRow(
+                    label: '安装与运行状态',
+                    value: '${svc.installed ? '已安装' : '未安装'} · ${svc.stateLabel}${svc.startType.isNotEmpty ? ' (${svc.startType})' : ''}',
+                    valueColor: svcColor,
+                  ),
+                  ValueRow(
+                    label: '服务路径',
+                    value: svc.binPath.isNotEmpty ? svc.binPath : '${svc.installDir}\\fa507nv_power_service.exe',
+                    showDivider: false,
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: widget.busy ? null : () => widget.onServiceAction('install'),
+                        icon: const Icon(Icons.install_desktop_rounded, size: 16),
+                        label: Text(
+                          svc.installed ? '更新并重启服务' : '一键安装并启动服务',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!widget.busy && svc.installed && !svc.running)
+                            ? () => widget.onServiceAction('start')
+                            : null,
+                        icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                        label: const Text('启动', style: TextStyle(fontSize: 12)),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!widget.busy && svc.installed && svc.running)
+                            ? () => widget.onServiceAction('stop')
+                            : null,
+                        icon: const Icon(Icons.stop_rounded, size: 16),
+                        label: const Text('停止', style: TextStyle(fontSize: 12)),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!widget.busy && svc.installed)
+                            ? () => widget.onServiceAction('restart')
+                            : null,
+                        icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                        label: const Text('重启', style: TextStyle(fontSize: 12)),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: (!widget.busy && svc.installed)
+                            ? () => widget.onServiceAction('uninstall')
+                            : null,
+                        style: OutlinedButton.styleFrom(foregroundColor: p.coral),
+                        icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                        label: const Text('卸载服务', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                ],
+              );
+
+              final connCard = K50Section(
+                title: '客户端通信与模拟调试',
                 trailing: StatusPill(
                   label: widget.connected
-                      ? (s.isMock ? '已连接 (模拟)' : '已连接 (实时硬件)')
+                      ? (s.isMock ? '已连接 (模拟)' : '已连接 (${s.runtimeKind == 'windows_service' ? '系统服务' : '控制台'})')
                       : '未连接',
                   color: widget.connected ? (s.isMock ? p.cyan : p.emerald) : p.amber,
                   compact: true,
@@ -88,16 +166,16 @@ class _ServicePageState extends State<ServicePage> {
                 children: [
                   Row(
                     children: [
-                      Text('回环地址', style: TextStyle(fontSize: 12.5, color: p.textSecondary)),
-                      const SizedBox(width: 12),
-                      Text('127.0.0.1 :', style: AppTheme.mono(context, size: 13, color: p.textMuted)),
+                      Text('回环端点', style: TextStyle(fontSize: 12.5, color: p.textSecondary)),
+                      const SizedBox(width: 10),
+                      Text('127.0.0.1 :', style: AppTheme.mono(context, size: 12.8, color: p.textMuted)),
                       const SizedBox(width: 6),
                       SizedBox(
-                        width: 84,
+                        width: 82,
                         child: TextField(
                           controller: _portCtrl,
                           keyboardType: TextInputType.number,
-                          style: AppTheme.mono(context, size: 12.8),
+                          style: AppTheme.mono(context, size: 12.5),
                           decoration: const InputDecoration(
                             isDense: true,
                             contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 7),
@@ -113,55 +191,16 @@ class _ServicePageState extends State<ServicePage> {
                             widget.onChangePort(parsed);
                           }
                         },
-                        child: const Text('应用端口', style: TextStyle(fontSize: 12)),
+                        child: const Text('应用', style: TextStyle(fontSize: 12)),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   ValueRow(label: '服务版本 / 运行时长', value: widget.connected ? 'v${s.version} · ${s.uptimeS.toStringAsFixed(0)}s' : '—'),
-                  ValueRow(label: '当前权限', value: widget.connected ? (s.isAdmin ? 'Administrator' : '普通用户') : '—', showDivider: false),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: widget.onLaunchLiveDaemon,
-                        icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
-                        label: const Text('启动提权后端', style: TextStyle(fontSize: 12)),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: widget.onLaunchMockDaemon,
-                        icon: const Icon(Icons.science_rounded, size: 16),
-                        label: const Text('启动模拟后端', style: TextStyle(fontSize: 12)),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: widget.connected ? widget.onShutdownDaemon : null,
-                        style: OutlinedButton.styleFrom(foregroundColor: p.coral),
-                        icon: const Icon(Icons.power_settings_new_rounded, size: 16),
-                        label: const Text('恢复并停止后端', style: TextStyle(fontSize: 12)),
-                      ),
-                    ],
-                  ),
-                ],
-              );
-
-              final autoCard = K50Section(
-                title: '免 UAC 开机自启（计划任务）',
-                subtitle: '安装时仅弹 1 次 UAC，此后登录自动静默运行 pythonw 守护，打开本界面零弹窗',
-                trailing: IconButton(
-                  tooltip: '刷新状态',
-                  onPressed: widget.connected ? widget.onRefreshAutostart : null,
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                ),
-                children: [
-                  ValueRow(label: '任务名称', value: auto?.taskName ?? 'FA507NV_USB_C_Hotfix_Daemon'),
+                  ValueRow(label: 'PawnIO 模块', value: widget.connected ? s.pawnioModule : '内置签名 LpcIO.bin'),
                   ValueRow(
-                    label: '安装状态',
-                    value: auto == null
-                        ? '（连接后端后可查）'
-                        : (auto.installed ? '已安装 · ${auto.state}' : '未安装'),
-                    valueColor: auto?.installed == true ? p.emerald : p.textMuted,
+                    label: '当前权限',
+                    value: widget.connected ? (s.isAdmin ? 'SYSTEM / Admin' : '普通用户') : '—',
                     showDivider: false,
                   ),
                   const SizedBox(height: 12),
@@ -169,38 +208,32 @@ class _ServicePageState extends State<ServicePage> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      FilledButton.icon(
-                        onPressed: () => widget.onAutostartAction('install'),
-                        icon: const Icon(Icons.install_desktop_rounded, size: 15),
-                        label: const Text('安装并启动', style: TextStyle(fontSize: 12)),
+                      OutlinedButton.icon(
+                        onPressed: widget.busy ? null : widget.onLaunchMock,
+                        icon: const Icon(Icons.science_rounded, size: 16),
+                        label: const Text('免 UAC 启动模拟后端', style: TextStyle(fontSize: 12)),
                       ),
-                      OutlinedButton(
-                        onPressed: () => widget.onAutostartAction('start'),
-                        child: const Text('立即运行', style: TextStyle(fontSize: 12)),
-                      ),
-                      OutlinedButton(
-                        onPressed: () => widget.onAutostartAction('stop'),
-                        child: const Text('结束任务', style: TextStyle(fontSize: 12)),
-                      ),
-                      OutlinedButton(
-                        onPressed: () => widget.onAutostartAction('uninstall'),
-                        style: OutlinedButton.styleFrom(foregroundColor: p.coral),
-                        child: const Text('卸载任务', style: TextStyle(fontSize: 12)),
-                      ),
+                      if (widget.connected && s.isMock)
+                        OutlinedButton.icon(
+                          onPressed: widget.busy ? null : widget.onShutdownDaemon,
+                          style: OutlinedButton.styleFrom(foregroundColor: p.coral),
+                          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
+                          label: const Text('关闭模拟后端', style: TextStyle(fontSize: 12)),
+                        ),
                     ],
                   ),
                 ],
               );
 
-              if (constraints.maxWidth < 880) {
-                return Column(children: [daemonCard, const SizedBox(height: 12), autoCard]);
+              if (constraints.maxWidth < 900) {
+                return Column(children: [svcCard, const SizedBox(height: 12), connCard]);
               }
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(child: daemonCard),
+                  Expanded(flex: 6, child: svcCard),
                   const SizedBox(width: 12),
-                  Expanded(child: autoCard),
+                  Expanded(flex: 5, child: connCard),
                 ],
               );
             },
@@ -209,7 +242,7 @@ class _ServicePageState extends State<ServicePage> {
           // Controlled Comparison Test
           K50Section(
             title: '一键受控对比测试（基线 → 爬坡 → 自动回滚）',
-            subtitle: '先采 2 秒原厂基线，再按当前档位限流运行指定时长并保存 JSON 报告到 backend/reports/',
+            subtitle: '先采 2 秒原厂基线，再按当前档位运行指定时长并保存 JSON 报告到 C:\\ProgramData\\FA507NVPowerConsole\\reports\\',
             trailing: StatusPill(
               label: ts.running ? '运行中: ${ts.phase}' : (ts.phase == 'done' ? '上次已完成' : '空闲'),
               color: ts.running ? p.cyan : (ts.phase == 'done' ? p.emerald : p.slate),
@@ -279,7 +312,7 @@ class _ServicePageState extends State<ServicePage> {
           const SizedBox(height: 14),
           // Event timeline
           K50Section(
-            title: '守护事件日志（最近 ${s.events.length} 条）',
+            title: '服务事件日志（最近 ${s.events.length} 条）',
             children: [
               if (s.events.isEmpty)
                 Text('暂无事件', style: TextStyle(fontSize: 12.5, color: p.textMuted))

@@ -75,6 +75,7 @@ class _ConsoleShellState extends State<ConsoleShell> {
   late final HotfixApiClient _api;
   Timer? _timer;
   int _tab = 0;
+  int _pollCount = 0;
   bool _connected = false;
   bool _busy = false;
   bool _loadingDiag = false;
@@ -82,17 +83,21 @@ class _ConsoleShellState extends State<ConsoleShell> {
   PowerStatusSnapshot _snapshot = PowerStatusSnapshot.sampleCapturedQc();
   List<HistoryPoint> _history = PowerStatusSnapshot.sampleCapturedHistory();
   Map<String, dynamic>? _diagDump;
-  AutostartInfo? _autostart;
+  WindowsServiceInfo _serviceInfo = WindowsServiceInfo.unknown;
 
   @override
   void initState() {
     super.initState();
     _api = HotfixApiClient(port: widget.initialPort);
     if (widget.enablePolling) {
-      _pollOnce(fetchFullHistory: true);
+      _refreshServiceInfo();
+      _pollOnce(fetchServiceInfo: true);
       _timer = Timer.periodic(
         const Duration(milliseconds: 600),
-        (_) => _pollOnce(fetchFullHistory: false),
+        (_) {
+          _pollCount++;
+          _pollOnce(fetchServiceInfo: _pollCount % 10 == 0);
+        },
       );
     }
   }
@@ -103,33 +108,43 @@ class _ConsoleShellState extends State<ConsoleShell> {
     super.dispose();
   }
 
-  Future<void> _pollOnce({required bool fetchFullHistory}) async {
+  Future<void> _refreshServiceInfo() async {
+    try {
+      final info = _connected
+          ? await _api.fetchServiceInfoRemote().catchError((_) => _api.queryWindowsServiceLocal())
+          : await _api.queryWindowsServiceLocal();
+      if (mounted) setState(() => _serviceInfo = info);
+    } catch (_) {}
+  }
+
+  Future<void> _pollOnce({required bool fetchServiceInfo}) async {
     if (_pollingInFlight) return;
     _pollingInFlight = true;
     try {
       final wasConnected = _connected;
       final st = await _api.fetchStatus();
-      List<HistoryPoint>? hist;
-      AutostartInfo? auto;
-      if (!wasConnected || fetchFullHistory) {
-        hist = await _api.fetchHistory(limit: 180);
-        auto = await _api.fetchAutostart();
-      } else {
-        hist = await _api.fetchHistory(limit: 180);
+      final hist = await _api.fetchHistory(limit: 180);
+      WindowsServiceInfo? svcInfo;
+      if (!wasConnected || fetchServiceInfo) {
+        svcInfo = await _api
+            .fetchServiceInfoRemote()
+            .catchError((_) => _api.queryWindowsServiceLocal());
       }
       if (!mounted) return;
       setState(() {
         _connected = true;
         _snapshot = st;
-        _history = hist!;
-        if (auto != null) _autostart = auto;
+        _history = hist;
+        if (svcInfo != null) _serviceInfo = svcInfo;
       });
     } catch (_) {
       if (!mounted) return;
       if (_connected) {
-        setState(() {
-          _connected = false;
-        });
+        setState(() => _connected = false);
+      }
+      if (fetchServiceInfo) {
+        final local = await _api.queryWindowsServiceLocal();
+        if (mounted) setState(() => _serviceInfo = local);
       }
     } finally {
       _pollingInFlight = false;
@@ -162,7 +177,9 @@ class _ConsoleShellState extends State<ConsoleShell> {
 
     final connColor = _connected ? (s.isMock ? p.cyan : p.emerald) : p.amber;
     final connText = _connected
-        ? (s.isMock ? 'MOCK · 127.0.0.1:${_api.port}' : 'LIVE · PawnIO I2EC')
+        ? (s.isMock
+            ? 'MOCK · 127.0.0.1:${_api.port}'
+            : (s.runtimeKind == 'windows_service' ? 'SERVICE · PawnIO I2EC' : 'LIVE · PawnIO I2EC'))
         : '离线回放预览';
 
     return Scaffold(
@@ -203,8 +220,8 @@ class _ConsoleShellState extends State<ConsoleShell> {
                       if (i == 1 && _connected && _diagDump == null) {
                         _refreshDiag();
                       }
-                      if (i == 2 && _connected) {
-                        _refreshAutostart();
+                      if (i == 2) {
+                        _refreshServiceInfo();
                       }
                     },
                     destinations: const [
@@ -219,8 +236,8 @@ class _ConsoleShellState extends State<ConsoleShell> {
                         label: Text('寄存器'),
                       ),
                       NavigationRailDestination(
-                        icon: Icon(Icons.tune_outlined),
-                        selectedIcon: Icon(Icons.tune_rounded),
+                        icon: Icon(Icons.miscellaneous_services_outlined),
+                        selectedIcon: Icon(Icons.miscellaneous_services_rounded),
                         label: Text('服务'),
                       ),
                     ],
@@ -242,7 +259,6 @@ class _ConsoleShellState extends State<ConsoleShell> {
           Expanded(
             child: Column(
               children: [
-                // Compact desktop top header bar
                 Container(
                   height: 48,
                   padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -278,6 +294,7 @@ class _ConsoleShellState extends State<ConsoleShell> {
                       MonitorPage(
                         snapshot: s,
                         history: _history,
+                        serviceInfo: _serviceInfo,
                         connected: _connected,
                         busy: _busy,
                         onToggleEnabled: (en) => _runAction(
@@ -323,8 +340,8 @@ class _ConsoleShellState extends State<ConsoleShell> {
                           final st = await _api.setMockScenario(sc);
                           if (mounted) setState(() => _snapshot = st);
                         }),
-                        onLaunchLiveDaemon: () => _launchDaemon(mock: false),
-                        onLaunchMockDaemon: () => _launchDaemon(mock: true),
+                        onServiceAction: _handleServiceAction,
+                        onLaunchMock: _handleLaunchMock,
                       ),
                       RegistersPage(
                         snapshot: s,
@@ -339,38 +356,33 @@ class _ConsoleShellState extends State<ConsoleShell> {
                       ),
                       ServicePage(
                         snapshot: s,
+                        serviceInfo: _serviceInfo,
                         connected: _connected,
+                        busy: _busy,
                         port: _api.port,
-                        autostart: _autostart,
                         onChangePort: (newPort) {
                           setState(() {
                             _api.port = newPort;
                             _connected = false;
                             _diagDump = null;
                           });
-                          _pollOnce(fetchFullHistory: true);
+                          _pollOnce(fetchServiceInfo: true);
                           _toast('已切换端口为 $newPort');
                         },
-                        onLaunchLiveDaemon: () => _launchDaemon(mock: false),
-                        onLaunchMockDaemon: () => _launchDaemon(mock: true),
+                        onServiceAction: _handleServiceAction,
+                        onRefreshService: _refreshServiceInfo,
+                        onLaunchMock: _handleLaunchMock,
                         onShutdownDaemon: () => _runAction(
                           () async {
                             await _api.shutdownDaemon();
                             if (mounted) setState(() => _connected = false);
                           },
-                          okMsg: '守护进程已恢复 EC 原状并退出',
+                          okMsg: '模拟后端已安全停止',
                         ),
                         onStartTest: (dur) => _runAction(
                           () => _api.startControlledTest(durationS: dur),
                           okMsg: '已开始 ${dur.round()} 秒受控对比测试',
                         ),
-                        onAutostartAction: (act) => _runAction(() async {
-                          final msg = await _api.runAutostartHelper(act);
-                          _toast(msg);
-                          await Future<void>.delayed(const Duration(seconds: 2));
-                          await _refreshAutostart();
-                        }),
-                        onRefreshAutostart: _refreshAutostart,
                       ),
                     ],
                   ),
@@ -395,21 +407,22 @@ class _ConsoleShellState extends State<ConsoleShell> {
     }
   }
 
-  Future<void> _refreshAutostart() async {
-    try {
-      final info = await _api.fetchAutostart();
-      if (mounted) setState(() => _autostart = info);
-    } catch (_) {}
+  Future<void> _handleServiceAction(String action) async {
+    await _runAction(() async {
+      final msg = await _api.manageWindowsService(action);
+      _toast(msg);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await _refreshServiceInfo();
+      await _pollOnce(fetchServiceInfo: true);
+    });
   }
 
-  Future<void> _launchDaemon({required bool mock}) async {
-    try {
-      final msg = await _api.launchLocalDaemon(mock: mock);
+  Future<void> _handleLaunchMock() async {
+    await _runAction(() async {
+      final msg = await _api.launchMockService();
       _toast(msg);
-      await Future<void>.delayed(const Duration(milliseconds: 900));
-      await _pollOnce(fetchFullHistory: true);
-    } catch (e) {
-      _toast('启动失败: $e');
-    }
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await _pollOnce(fetchServiceInfo: true);
+    });
   }
 }

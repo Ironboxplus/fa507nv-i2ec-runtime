@@ -11,6 +11,7 @@ class MonitorPage extends StatefulWidget {
     super.key,
     required this.snapshot,
     required this.history,
+    required this.serviceInfo,
     required this.connected,
     required this.busy,
     required this.onToggleEnabled,
@@ -19,12 +20,13 @@ class MonitorPage extends StatefulWidget {
     required this.onEmergencyRevert,
     required this.onResetCap,
     required this.onSelectMockScenario,
-    required this.onLaunchLiveDaemon,
-    required this.onLaunchMockDaemon,
+    required this.onServiceAction,
+    required this.onLaunchMock,
   });
 
   final PowerStatusSnapshot snapshot;
   final List<HistoryPoint> history;
+  final WindowsServiceInfo serviceInfo;
   final bool connected;
   final bool busy;
   final ValueChanged<bool> onToggleEnabled;
@@ -33,8 +35,8 @@ class MonitorPage extends StatefulWidget {
   final VoidCallback onEmergencyRevert;
   final VoidCallback onResetCap;
   final ValueChanged<String> onSelectMockScenario;
-  final VoidCallback onLaunchLiveDaemon;
-  final VoidCallback onLaunchMockDaemon;
+  final ValueChanged<String> onServiceAction;
+  final VoidCallback onLaunchMock;
 
   @override
   State<MonitorPage> createState() => _MonitorPageState();
@@ -87,8 +89,10 @@ class _MonitorPageState extends State<MonitorPage> {
         children: [
           if (!widget.connected) ...[
             _OfflineBanner(
-              onLaunchLive: widget.onLaunchLiveDaemon,
-              onLaunchMock: widget.onLaunchMockDaemon,
+              serviceInfo: widget.serviceInfo,
+              busy: widget.busy,
+              onServiceAction: widget.onServiceAction,
+              onLaunchMock: widget.onLaunchMock,
             ),
             const SizedBox(height: 14),
           ],
@@ -586,16 +590,27 @@ class _ProfileCard extends StatelessWidget {
 
 class _OfflineBanner extends StatelessWidget {
   const _OfflineBanner({
-    required this.onLaunchLive,
+    required this.serviceInfo,
+    required this.busy,
+    required this.onServiceAction,
     required this.onLaunchMock,
   });
 
-  final VoidCallback onLaunchLive;
+  final WindowsServiceInfo serviceInfo;
+  final bool busy;
+  final ValueChanged<String> onServiceAction;
   final VoidCallback onLaunchMock;
 
   @override
   Widget build(BuildContext context) {
     final p = AppTheme.paletteOf(context);
+    final isInstalled = serviceInfo.installed;
+    final primaryAction = isInstalled ? 'start' : 'install';
+    final primaryLabel = isInstalled ? '启动系统服务' : '一键安装并启动系统服务';
+    final desc = isInstalled
+        ? '系统服务 ${serviceInfo.serviceName} 当前状态：${serviceInfo.stateLabel}（未连接 127.0.0.1:18787）。点击启动即可实时接管，或先用模拟模式预览。'
+        : '系统服务 ${serviceInfo.serviceName} 尚未安装。点右侧按钮仅需 1 次 UAC 即可安装为永久后台服务（开机自启、无需 Python、此后零弹窗）。';
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       decoration: BoxDecoration(
@@ -605,17 +620,17 @@ class _OfflineBanner extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(Icons.link_off_rounded, color: p.amber, size: 19),
+          Icon(Icons.miscellaneous_services_rounded, color: p.amber, size: 20),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '本地守护进程未连接（127.0.0.1:18787）。当前展示实机录屏回放样本；启动提权守护或模拟模式后即可实时读写。',
+              desc,
               style: TextStyle(fontSize: 12.2, color: p.textPrimary),
             ),
           ),
           const SizedBox(width: 10),
           OutlinedButton(
-            onPressed: onLaunchMock,
+            onPressed: busy ? null : onLaunchMock,
             style: OutlinedButton.styleFrom(
               foregroundColor: p.textPrimary,
               side: BorderSide(color: p.border),
@@ -625,14 +640,14 @@ class _OfflineBanner extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           FilledButton.icon(
-            onPressed: onLaunchLive,
+            onPressed: busy ? null : () => onServiceAction(primaryAction),
             style: FilledButton.styleFrom(
               backgroundColor: p.amber,
               foregroundColor: Colors.black,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             ),
-            icon: const Icon(Icons.admin_panel_settings_rounded, size: 15),
-            label: const Text('启动提权守护', style: TextStyle(fontSize: 11.8, fontWeight: FontWeight.w700)),
+            icon: Icon(isInstalled ? Icons.play_arrow_rounded : Icons.install_desktop_rounded, size: 16),
+            label: Text(primaryLabel, style: const TextStyle(fontSize: 11.8, fontWeight: FontWeight.w700)),
           ),
         ],
       ),

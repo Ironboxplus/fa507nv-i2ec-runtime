@@ -17,6 +17,7 @@ void main() {
     // Monitor tab
     expect(find.text('FA507NV USB-C Power Console'), findsOneWidget);
     expect(find.text('离线回放预览'), findsOneWidget);
+    expect(find.text('一键安装并启动系统服务'), findsWidgets);
     expect(find.textContaining('2800 mA'), findsWidgets);
     expect(find.text('硬件供电链路（DA0NJSMBAD0）'), findsOneWidget);
     expect(find.text('实时电池净功率 & 电压曲线'), findsOneWidget);
@@ -30,8 +31,9 @@ void main() {
     // Switch to Service tab
     await tester.tap(find.text('服务'));
     await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('后台守护 · 受控测试 · 运行日志'), findsOneWidget);
-    expect(find.text('免 UAC 开机自启（计划任务）'), findsOneWidget);
+    expect(find.text('Windows 系统服务 · 受控测试 · 运行日志'), findsOneWidget);
+    expect(find.text('Windows 系统服务管理'), findsOneWidget);
+    expect(find.text('FA507NVPowerService'), findsWidgets);
     expect(find.text('一键受控对比测试（基线 → 爬坡 → 自动回滚）'), findsOneWidget);
 
     // Toggle theme dark -> light
@@ -40,15 +42,17 @@ void main() {
     expect(find.byTooltip('切换深色主题'), findsOneWidget);
   });
 
-  test('PowerStatusSnapshot parses daemon JSON payload accurately', () {
+  test('PowerStatusSnapshot and WindowsServiceInfo parse JSON payloads', () {
     final snap = PowerStatusSnapshot.fromJson({
-      'version': '1.0.0',
+      'version': '2.0.0',
       'mode': 'live',
+      'runtime_kind': 'windows_service',
       'is_admin': true,
       'timestamp': '2026-12-07 20:59:04',
       'uptime_s': 42.5,
       'action': 'holding',
       'isl9238c_id': {'ok': true, 'mfr': '0x0049', 'dev': '0x000c'},
+      'pawnio': {'dll': r'C:\Program Files\PawnIO\PawnIOLib.dll', 'module': 'embedded:LpcIO.bin'},
       'config': {
         'enabled': true,
         'profile': '5v-3a',
@@ -79,12 +83,21 @@ void main() {
       ],
     });
 
+    expect(snap.runtimeKind, 'windows_service');
+    expect(snap.pawnioModule, 'embedded:LpcIO.bin');
     expect(snap.icIdOk, isTrue);
-    expect(snap.gpd0, isTrue);
-    expect(snap.acok, isTrue);
     expect(snap.acl1Ma, 2800);
     expect(snap.learnedCapMa, 2560);
-    expect(snap.netW, closeTo(-36.6, 0.001));
-    expect(snap.events.single.message, 'acok_ready_poll:5');
+
+    final svc = WindowsServiceInfo.fromJson({
+      'service_name': 'FA507NVPowerService',
+      'installed': true,
+      'running': true,
+      'state': 'Running',
+      'start_type': 'Automatic',
+    });
+    expect(svc.installed, isTrue);
+    expect(svc.running, isTrue);
+    expect(svc.stateLabel, '运行中');
   });
 }

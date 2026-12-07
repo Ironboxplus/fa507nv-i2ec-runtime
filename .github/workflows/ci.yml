@@ -154,3 +154,43 @@ jobs:
           name: fa507nv-flutter-release-raw
           path: app/build/windows/x64/runner/Release
           retention-days: 2
+
+  bundle-single-exe:
+    needs: [go-service, flutter-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Test single-EXE packager
+        working-directory: packager
+        run: go test -v ./...
+      - uses: actions/download-artifact@v4
+        with:
+          name: fa507nv-flutter-release-raw
+          path: stage/bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: fa507nv-power-service-windows-x64
+          path: stage/bundle/service
+      - name: Build all-in-one FA507NV-Power-Console.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          Copy-Item "README.md" "stage/bundle/README.md" -Force
+          Remove-Item "packager/payload/payload.zip" -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path "stage/bundle/*" -DestinationPath "packager/payload/payload.zip" -CompressionLevel Optimal -Force
+          Set-Content -Path "packager/payload/build_id.txt" -Value $shortSha -NoNewline
+          New-Item -ItemType Directory -Force -Path "dist/single-exe" | Out-Null
+          Push-Location packager
+          go build -trimpath -ldflags="-H=windowsgui -s -w" -o "../dist/single-exe/FA507NV-Power-Console.exe" .
+          Pop-Location
+          $exe = Get-Item "dist/single-exe/FA507NV-Power-Console.exe"
+          Write-Host "Built single EXE: $($exe.Name) ($([math]::Round($exe.Length / 1MB, 2)) MB)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FA507NV-Power-Console-windows-x64
+          path: dist/single-exe/FA507NV-Power-Console.exe
+          retention-days: 14

@@ -1,20 +1,47 @@
-# FA507NV USB-C Power Console & Runtime I2EC Hot-Patch
+# FA507NV USB-C Power Console & Windows Service
 
-Zero-flash runtime fix & Flutter Windows desktop monitor for the USB-C charging bug on **ASUS TUF Gaming A15 FA507NV** (`BIOS FA507NV.318`, `EC 3.14`, `IT5570VG-256/CX`, `IT8857FN/DX`, `ISL9238CHRTZ-T`, board `DA0NJSMBAD0`).
+Zero-flash runtime fix, standalone native **Windows Service (`FA507NVPowerService`)**, and **Flutter Windows Desktop** control console — packaged into a **single portable `FA507NV-Power-Console.exe`** (zero Python runtime required).
 
-Uses already-signed **PawnIO** (`LpcIO.bin`) over IT5570 **Depth-2 SuperIO I2EC** (`D2ADR=0x2E`, `D2DAT=0x2F`) — **no EC flashing, no unsigned drivers, no `ACPI.sys` (`0x62/0x66`) contention, and all hardware protections (`OVP/OCP/UVLO/OTP/ROLE_RESULT#`) remain intact.**
+Targets **ASUS TUF Gaming A15 FA507NV** (`BIOS FA507NV.318`, `EC 3.14`, `IT5570VG-256/CX`, `IT8857FN/DX`, `ISL9238CHRTZ-T`, board `DA0NJSMBAD0`), using already-signed **PawnIO** (`PawnIOLib.dll` + embedded official signed `LpcIO.bin` 0.2.12) over IT5570 **Depth-2 SuperIO I2EC** (`D2ADR=0x2E`, `D2DAT=0x2F`).
 
-## Verified Breakthrough (Live Hardware)
+> No EC firmware is flashed, no unsigned drivers are loaded, `0x62/0x66` (`ACPI.sys`) is never touched, and all hardware protections (`OVP/OCP/UVLO/OTP/ROLE_RESULT#`) remain intact.
 
-Earlier probes assumed I2EC was blocked because they wrote SIO Depth-1 reserved registers `0x11/0x10/0x12` directly and tested a non-existent dedicated `0x681–0x683` window. Using IT5570 **Depth-2 indirect registers (`0x2E/0x2F`)** confirmed:
+## Quick Start (All-in-One Single EXE — Zero Python Required)
 
-- 9/9 H2RAM signature bytes (`0x105A..0x1079`) match `FA507NV.318` firmware verbatim.
-- `SPCTRL1 (0x200D) = 0xC3` (`I2EC = read-write`, enabled by stock boot table `0x5757`).
-- Direct SMBus Channel 4 (`0x1CA0`) reads/writes to `ISL9238C (0x12, 0x0049/0x000C)` and `IT8857 (0x98)` return `HOSTA = 0x02`, cleanly synchronized via EC's native pause flag `XRAM[0x030E] bit 1` (always restored in `finally`).
-- **Live QC 5V verification** (under ~49 W baseline load):
-  - `ISL9238C` `ACOK (0x4D bit 14)` asserts reliably at **1.25 s** (`t_ADP_DEB` debounce) in **Boost mode (`state_bits = 1`)**.
-  - **1500 mA (~7.5 W)**: zero brownout (`VINDPM 0x0D00 ≈ 4440 mV`), `Vbat +170 mV`, smoothed net discharge `-49.5 W → -39.8 W`, clean auto-revert.
-  - **2800 mA (~14 W)**: 9/9 ramp steps passed (`768..2800 mA`), `Vbat +234 mV` peak, smoothed net discharge `-49.3 W → -36.6 W`, coulomb-counter drain `-31.9 W`, clean auto-revert.
+1. Install signed [PawnIO](https://pawnio.eu/) (provides `PawnIO.sys` + `C:\Program Files\PawnIO\PawnIOLib.dll`).
+2. Download **`FA507NV-Power-Console.exe`** from the latest green GitHub Actions artifact (`FA507NV-Power-Console-windows-x64`).
+3. Double-click **`FA507NV-Power-Console.exe`** to open the Flutter console.
+4. Click **一键安装并启动系统服务** (1 UAC prompt):
+   - Installs standalone `fa507nv_power_service.exe` to `C:\ProgramData\FA507NVPowerConsole\`.
+   - Registers genuine Windows Service **`FA507NVPowerService`** (`LocalSystem`, Automatic start, failure auto-restart).
+   - Starts immediately on `127.0.0.1:18787` — zero UAC ever again, even across reboots or if you move/delete the single EXE.
+   - Cleanly reverts `GPD0=0` and restores `0x030E` on Service Stop / Windows Shutdown.
+
+### Standalone Headless Windows Service CLI
+
+You can also download **`fa507nv_power_service.exe`** separately (`fa507nv-power-service-windows-x64`) or invoke it via `FA507NV-Power-Console.exe --service <cmd>`:
+
+```powershell
+# Run as Administrator:
+fa507nv_power_service.exe install     # Copy to ProgramData, register FA507NVPowerService, start
+fa507nv_power_service.exe status      # Print JSON service status
+fa507nv_power_service.exe stop        # Cleanly revert EC and stop service
+fa507nv_power_service.exe start       # Start service
+fa507nv_power_service.exe restart     # Restart service
+fa507nv_power_service.exe uninstall   # Stop and delete Windows Service
+
+# No admin required — launch mock simulator for UI preview:
+fa507nv_power_service.exe run --mode mock --port 18787
+```
+
+## Verified Live Hardware Results
+
+- **Depth-2 I2EC (`0x2E/0x2F`)**: 9/9 H2RAM signature bytes (`0x105A..0x1079`) matched verbatim, `SPCTRL1 (0x200D) = 0xC3` (`I2EC = read-write`).
+- **SMBus Ch4 (`0x1CA0`)**: Verified `ISL9238C (0x12, Mfr=0x0049, Dev=0x000C)` and `IT8857 (0x98)` with EC quiesce bit `0x030E bit1` always restored in `defer`/`finally`.
+- **Live QC 5V (under ~49 W system load)**:
+  - `ISL9238C` `ACOK (0x4D bit14)` asserts reliably at **1.25 s** (`t_ADP_DEB`) in **Boost mode (`state=1`)**.
+  - **1500 mA (~7.5 W)**: zero brownout (`VINDPM 0x0D00 ≈ 4440 mV`), `Vbat +170 mV`, smoothed net discharge `-49.5 W → -39.8 W`.
+  - **2800 mA (~14 W)**: 9/9 ramp steps passed, `Vbat +234 mV` peak, smoothed net discharge `-49.3 W → -36.6 W`, coulomb-counter drain `-31.9 W`, clean auto-revert.
 
 ## Charger Protocol Matrix
 
@@ -28,29 +55,8 @@ Earlier probes assumed I2EC was blocked because they wrote SIO Depth-1 reserved 
 
 ## Repository Layout
 
-- `src/probe_ec_i2ec_d2.py` — 100% read-only Depth-2 I2EC baseline probe
-- `src/inspect_pd_charger.py` — self-elevating read-only EC + ISL9238C + IT8857 snapshot tool
-- `src/fa507nv_pd_hotfix.py` — core state-machine injector, VINDPM + ACOK current ramp, signed EC battery reader (`0x0344..0x034B`), CLI `--mode test|daemon`
-- `src/hotfix_service.py` — elevated localhost HTTP daemon (`127.0.0.1:18787`, `--mode live|mock`)
-- `src/install_autostart.py` — one-time UAC Windows Scheduled Task helper (`FA507NV_USB_C_Hotfix_Daemon`, zero UAC prompts afterwards)
-- `src/launch_ui.py` — convenience launcher for daemon + Flutter UI
-- `app/` — zero-third-party-dependency **Flutter Windows Desktop** console (`实时 / 寄存器 / 服务`)
-- `tests/` — Python unit & HTTP daemon integration tests
-- `.github/workflows/ci.yml` — builds & tests Python (`ubuntu-24.04` + `windows-latest`), PawnIO module, and Flutter Windows x64 release zip artifact (`fa507nv-power-console-windows-x64`)
-
-## Quick Start (Portable Actions Artifact)
-
-1. Ensure signed [PawnIO](https://pawnio.eu/) (with `LpcIO.bin`) and Python 3.11+ are installed on Windows.
-2. Download `fa507nv-power-console-windows-x64` from the latest green GitHub Actions run and unzip it.
-3. Run `fa507nv_charge_ui.exe` (or `python launch_ui.py`).
-4. Optional zero-UAC startup: click **服务 → 安装并启动** (accept UAC once) or run:
-   ```powershell
-   python backend\install_autostart.py install
-   ```
-
-> **CLI-only 20s controlled test (auto-reverts):**
-> ```powershell
-> python src\fa507nv_pd_hotfix.py --mode test --profile 5v --duration 20
-> ```
->
-> No firmware image is modified or flashed by this project.
+- `service/` — Standalone native Go Windows Service (`FA507NVPowerService`, embeds verified signed `LpcIO.bin`)
+- `app/` — Zero-third-party-dependency Flutter Windows Desktop console (`实时 / 寄存器 / 服务`)
+- `packager/` — Pure-Go Win32 GUI single-EXE bundler (`FA507NV-Power-Console.exe`)
+- `src/` & `tests/` — Original Python probe/inspector/CLI tools and unit tests
+- `.github/workflows/ci.yml` — Automated cross-platform tests & single-EXE + standalone service release builds
