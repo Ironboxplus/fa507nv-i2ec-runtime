@@ -176,6 +176,13 @@ class IT5570LiveBus:
         self.write8(SMBUS4_HOSTA, 0xFE)
         raise TimeoutError(f"SMBus4 transfer timeout (HOSTA={st:#x})")
 
+    def _release_smbus4_pause(self, fallback_030e: int) -> None:
+        try:
+            cur = self.read8(EC_SMBUS4_PAUSE_ADDR)
+        except Exception:
+            cur = fallback_030e
+        self.write8(EC_SMBUS4_PAUSE_ADDR, cur & (~EC_SMBUS4_PAUSE_BIT & 0xFF))
+
     def smbus4_read_word(self, addr8: int, reg: int) -> tuple[int | None, int]:
         orig_030e = self.read8(EC_SMBUS4_PAUSE_ADDR)
         self.write8(EC_SMBUS4_PAUSE_ADDR, orig_030e | EC_SMBUS4_PAUSE_BIT)
@@ -193,7 +200,7 @@ class IT5570LiveBus:
             hi = self.read8(SMBUS4_D1REG)
             return (hi << 8) | lo, st
         finally:
-            self.write8(EC_SMBUS4_PAUSE_ADDR, orig_030e)
+            self._release_smbus4_pause(orig_030e)
 
     def smbus4_read_byte(self, addr8: int, reg: int) -> tuple[int | None, int]:
         orig_030e = self.read8(EC_SMBUS4_PAUSE_ADDR)
@@ -210,7 +217,7 @@ class IT5570LiveBus:
                 return None, st
             return self.read8(SMBUS4_D0REG), st
         finally:
-            self.write8(EC_SMBUS4_PAUSE_ADDR, orig_030e)
+            self._release_smbus4_pause(orig_030e)
 
     def smbus4_write_word(self, addr8: int, reg: int, val: int) -> tuple[bool, int]:
         orig_030e = self.read8(EC_SMBUS4_PAUSE_ADDR)
@@ -227,7 +234,7 @@ class IT5570LiveBus:
             st = self._smbus4_wait_done()
             return (st & 0x7C) == 0, st
         finally:
-            self.write8(EC_SMBUS4_PAUSE_ADDR, orig_030e)
+            self._release_smbus4_pause(orig_030e)
 
 
 def encode_acl1_ma(ma: int) -> int:

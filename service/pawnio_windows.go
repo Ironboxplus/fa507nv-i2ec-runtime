@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -187,6 +188,7 @@ func (c *PawnIOClient) Close() error {
 
 // IT5570LiveBus implements ECBus using verified Depth-2 I2EC (0x2E/0x2F) + SMBus4 (0x1CA0).
 type IT5570LiveBus struct {
+	mu     sync.Mutex
 	client *PawnIOClient
 }
 
@@ -202,8 +204,21 @@ func NewIT5570LiveBus(dllPath, modulePath string) (*IT5570LiveBus, string, strin
 	return &IT5570LiveBus{client: c}, c.dllPath, c.moduleSource, nil
 }
 
+func (b *IT5570LiveBus) clearSMBus4Pause(fallback uint8) {
+	if cur, err := b.Read8(ECSMBus4PauseAddr); err == nil {
+		_ = b.Write8(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
+	} else {
+		_ = b.Write8(ECSMBus4PauseAddr, fallback&^ECSMBus4PauseBit)
+	}
+}
+
 func (b *IT5570LiveBus) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.client != nil {
+		if cur, err := b.Read8(ECSMBus4PauseAddr); err == nil && (cur&ECSMBus4PauseBit) != 0 {
+			_ = b.Write8(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
+		}
 		return b.client.Close()
 	}
 	return nil
@@ -290,6 +305,8 @@ func (b *IT5570LiveBus) smbus4WaitDone() (uint8, error) {
 }
 
 func (b *IT5570LiveBus) withSMBus4Paused(fn func() error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	orig, err := b.Read8(ECSMBus4PauseAddr)
 	if err != nil {
 		return err
@@ -297,9 +314,7 @@ func (b *IT5570LiveBus) withSMBus4Paused(fn func() error) error {
 	if err := b.Write8(ECSMBus4PauseAddr, orig|ECSMBus4PauseBit); err != nil {
 		return err
 	}
-	defer func() {
-		_ = b.Write8(ECSMBus4PauseAddr, orig)
-	}()
+	defer b.clearSMBus4Pause(orig)
 	time.Sleep(6 * time.Millisecond)
 	return fn()
 }

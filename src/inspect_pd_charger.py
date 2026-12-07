@@ -297,9 +297,10 @@ def run_one_snapshot(
                     it8857[name] = {"val": f"{val:#04x}" if val is not None else None, "hosta": f"{st:#04x}"}
                 result["it8857"] = it8857
             finally:
-                bus.write8(EC_SMBUS4_PAUSE_ADDR, orig_030e)
+                cur_030e = bus.read8(EC_SMBUS4_PAUSE_ADDR)
+                bus.write8(EC_SMBUS4_PAUSE_ADDR, cur_030e & (~EC_SMBUS4_PAUSE_BIT & 0xFF))
                 restored = bus.read8(EC_SMBUS4_PAUSE_ADDR)
-                result["smbus4_lock_restored"] = (restored == orig_030e)
+                result["smbus4_lock_restored"] = ((restored & EC_SMBUS4_PAUSE_BIT) == 0)
 
     result["battery_wmi"] = sample_battery_wmi(battery_interval)
 

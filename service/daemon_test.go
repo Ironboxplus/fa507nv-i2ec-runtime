@@ -143,3 +143,39 @@ func TestHotfixHTTPDaemonLifecycle(t *testing.T) {
 		t.Fatalf("missing 0x4d in diag: %+v", diag)
 	}
 }
+
+func TestRecoverStaleSMBus4LockAndClassify(t *testing.T) {
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 5 * time.Millisecond
+	// Simulate a leaked bit1 pause lock with unrelated bit6 set by EC.
+	bus.Mem[ECSMBus4PauseAddr] = 0x42
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	daemon, err := NewHotfixDaemon(
+		bus, "mock", "console", "mock", "mock", cfgPath,
+		40*time.Millisecond, 10*time.Millisecond, 5*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("NewHotfixDaemon failed: %v", err)
+	}
+
+	if got := bus.Mem[ECSMBus4PauseAddr]; got != 0x40 {
+		t.Fatalf("expected 0x030E=0x40 (bit1 cleared, bit6 preserved), got 0x%02x", got)
+	}
+	if got := bus.Mem[ECPDRefreshTimerAddr]; got != ECPDRefreshTicks {
+		t.Fatalf("expected 0x03A3=0x%02x, got 0x%02x", ECPDRefreshTicks, got)
+	}
+	st := daemon.GetStatus()
+	if st["interlocks"].(map[string]any)["smbus4_lock_clean"] != true {
+		t.Fatalf("expected smbus4_lock_clean=true after recovery, got %+v", st["interlocks"])
+	}
+
+	clsLock := ClassifyCharger(ECState{PDINActive: true, SMBus4Paused: true}, ChargerStatus{}, false, 0)
+	if clsLock.Code != "smbus4_locked" {
+		t.Fatalf("expected smbus4_locked, got %+v", clsLock)
+	}
+	clsPend := ClassifyCharger(ECState{PDINActive: true, PortB: 0x00}, ChargerStatus{}, false, 0)
+	if clsPend.Code != "pdin_pending" {
+		t.Fatalf("expected pdin_pending, got %+v", clsPend)
+	}
+}

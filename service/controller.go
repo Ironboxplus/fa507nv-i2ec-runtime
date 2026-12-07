@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.0.0"
+	ServiceVersion = "2.0.1"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -16,8 +16,10 @@ const (
 	SMBus4D0Reg  uint16 = 0x1CA4
 	SMBus4D1Reg  uint16 = 0x1CA6
 
-	ECSMBus4PauseAddr uint16 = 0x030E
-	ECSMBus4PauseBit  uint8  = 0x02
+	ECSMBus4PauseAddr    uint16 = 0x030E
+	ECSMBus4PauseBit     uint8  = 0x02
+	ECPDRefreshTimerAddr uint16 = 0x03A3
+	ECPDRefreshTicks     uint8  = 0x0A
 
 	ISL9238Addr8 uint8 = 0x12
 	IT8857Addr8  uint8 = 0x98
@@ -126,6 +128,7 @@ type ECState struct {
 	IT8857Present bool  `json:"it8857_present"`
 	BarrelAC      bool  `json:"barrel_ac"`
 	ChgDisabled   bool  `json:"chg_disabled"`
+	SMBus4Paused  bool  `json:"smbus4_paused"`
 	PortB         uint8 `json:"port_b"`
 	State05B7     uint8 `json:"state_05b7"`
 	NegW          uint8 `json:"neg_w"`
@@ -181,6 +184,7 @@ func ReadECState(bus ECBus) (ECState, error) {
 	if err != nil {
 		return ECState{}, err
 	}
+	r030e, _ := r(ECSMBus4PauseAddr)
 	r03b7, err := r(0x03B7)
 	if err != nil {
 		return ECState{}, err
@@ -214,6 +218,7 @@ func ReadECState(bus ECBus) (ECState, error) {
 		IT8857Present: (r0308 & 0x08) != 0,
 		BarrelAC:      (r03bd & 0x01) != 0,
 		ChgDisabled:   (r0754 & 0x40) != 0,
+		SMBus4Paused:  (r030e & ECSMBus4PauseBit) != 0,
 		PortB:         r0794,
 		State05B7:     r05b7,
 		NegW:          r05bf,
@@ -356,6 +361,24 @@ func (c *HotfixController) sleep(d time.Duration) {
 	} else {
 		time.Sleep(d)
 	}
+}
+
+// RecoverStaleSMBus4Lock clears a leaked EC SMBus4 quiesce bit (XRAM[0x030E] bit 1)
+// while preserving all other bits, and sets XRAM[0x03A3]=0x0A (matching stock
+// FA507NV.318 OEM resume command 0x76 @ 0x1BA1A) so EC runs pd_read_entry(1).
+func RecoverStaleSMBus4Lock(bus ECBus) (bool, uint8, error) {
+	cur, err := bus.Read8(ECSMBus4PauseAddr)
+	if err != nil {
+		return false, 0, err
+	}
+	if (cur & ECSMBus4PauseBit) == 0 {
+		return false, cur, nil
+	}
+	if err := bus.Write8(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit); err != nil {
+		return false, cur, err
+	}
+	_ = bus.Write8(ECPDRefreshTimerAddr, ECPDRefreshTicks)
+	return true, cur, nil
 }
 
 func (c *HotfixController) VerifyChargerIC() (bool, uint16, uint16, error) {

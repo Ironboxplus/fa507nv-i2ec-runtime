@@ -68,12 +68,28 @@ func ClassifyCharger(ec ECState, chg ChargerStatus, activeInjected bool, applied
 			Tone:   "slate",
 		}
 	}
-	if !ec.PDINActive || (ec.PortB&0x80) == 0 {
+	if ec.SMBus4Paused {
+		return Classification{
+			Code:   "smbus4_locked",
+			Label:  "SMBus4 暂停锁未释放 (0x030E)",
+			Detail: "检测到 0x030E bit1 = 1，EC 原生 PD 轮询 (0x0B11C) 处于暂停态；请等待自动释放或重启服务。",
+			Tone:   "coral",
+		}
+	}
+	if !ec.PDINActive {
 		return Classification{
 			Code:   "battery_only",
 			Label:  "纯电池运行（未接 USB-C）",
 			Detail: "未检测到 VBUS ≥ 4.73V 输入，后台服务低开销待命中。",
 			Tone:   "slate",
+		}
+	}
+	if (ec.PortB & 0x80) == 0 {
+		return Classification{
+			Code:   "pdin_pending",
+			Label:  "检测到 VBUS，等待 EC 识别 PD",
+			Detail: "PDIN# 为真 (VBUS ≥ 4.73V)，但 EC Port B (0x0794) 尚未上报连接；正在等待 EC 响应 PD_INT#。",
+			Tone:   "amber",
 		}
 	}
 	if ec.State05B7 == 2 && ec.ActW >= 45 && !activeInjected {
@@ -205,6 +221,13 @@ func NewHotfixDaemon(
 	}
 	if rampDelay > 0 {
 		d.ctrl.RampDelay = rampDelay
+	}
+
+	if recovered, raw030e, rerr := RecoverStaleSMBus4Lock(bus); rerr == nil && recovered {
+		d.recordEvent("warn", fmt.Sprintf("检测到残留 SMBus4 暂停锁 (0x030E=0x%02x bit1=1)，已自动释放并触发 EC PD 刷新", raw030e))
+		if mode == "live" {
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 
 	ok, mfr, dev, err := d.ctrl.VerifyChargerIC()
@@ -436,6 +459,7 @@ func (d *HotfixDaemon) tickOnce() {
 		"hardware_safe_to_patch": ec.HardwareSafeToPatch(),
 	}
 
+	ec.SMBus4Paused = (r030e & ECSMBus4PauseBit) != 0
 	cls := ClassifyCharger(ec, chg, d.ctrl.ActiveInjected, d.ctrl.AppliedACL1MA)
 	estInputV := 5.0
 	if ec.ActMV >= 4500 && !d.ctrl.ActiveInjected {
