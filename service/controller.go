@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.1.2"
+	ServiceVersion = "2.1.3"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -61,7 +61,8 @@ const (
 	DefaultFaultCooldown       = 3 * time.Second
 	DefaultOCPHiccupMaxGap     = 15 * time.Second
 	DefaultVindpmProbeDelay    = 120 * time.Millisecond
-	DefaultVindpmProbeCooldown = 25 * time.Second
+	DefaultVindpmProbeCooldown = 60 * time.Second
+	DefaultVindpmHysteresis    = 8 * time.Second
 	FaultFloorMA               = 768
 	PPSRelaxedVindpmMV         = 7500
 
@@ -532,6 +533,8 @@ type HotfixController struct {
 	lastSessionWasPPS     bool
 	lastVindpmMV          int
 	vindpmActStreak       int
+	vindpmClearStreak     int
+	lastVindpmActiveAt    time.Time
 	lastVindpmHoldProbeAt time.Time
 	it8857NackCount       int
 	unpluggedSince      time.Time
@@ -631,6 +634,16 @@ func (c *HotfixController) vindpmProbeCooldown() time.Duration {
 		return c.VindpmProbeCooldown
 	}
 	return DefaultVindpmProbeCooldown
+}
+
+// VindpmEngaged returns true while ISL9238C bit 13 is active or within the
+// 8-second release hysteresis window, preventing rapid 7.5V <-> 11V UI/telemetry
+// oscillation when VBUS hovers right on the hardware comparator edge.
+func (c *HotfixController) VindpmEngaged(liveActive bool) bool {
+	if liveActive {
+		return true
+	}
+	return !c.lastVindpmActiveAt.IsZero() && c.now().Sub(c.lastVindpmActiveAt) < DefaultVindpmHysteresis
 }
 
 // computeBrownoutCap computes a conservative multiplicative backoff (75% of
@@ -1002,9 +1015,11 @@ func (c *HotfixController) Revert(reason string) {
 	c.restoreHWVindpm()
 	c.it8857NackCount = 0
 	c.vindpmActStreak = 0
+	c.vindpmClearStreak = 0
 	c.VindpmAutoMV = 0
 	c.VbusFloorMV = 0
 	c.VindpmHoldVerified = false
+	c.lastVindpmActiveAt = time.Time{}
 	c.lastVindpmHoldProbeAt = time.Time{}
 	if c.ActiveInjected {
 		_ = c.Bus.Write8(0x05BF, 0)
@@ -1039,6 +1054,8 @@ func (c *HotfixController) ClearLearnedCap() {
 	c.VindpmAutoMV = 0
 	c.VindpmHoldVerified = false
 	c.vindpmActStreak = 0
+	c.vindpmClearStreak = 0
+	c.lastVindpmActiveAt = time.Time{}
 	c.lastVindpmHoldProbeAt = time.Time{}
 	if c.Tripped || len(c.faultTimes) > 0 {
 		c.History = append(c.History, "clear_fault_breaker")
@@ -1195,6 +1212,8 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 	c.VindpmAutoMV = 0
 	c.VindpmHoldVerified = false
 	c.vindpmActStreak = 0
+	c.vindpmClearStreak = 0
+	c.lastVindpmActiveAt = time.Time{}
 	c.lastVindpmHoldProbeAt = time.Time{}
 	if !c.ActiveInjected && c.AppliedACL1MA == 0 {
 		c.History = append(c.History, fmt.Sprintf("config_updated:%dmA:%dmV", targetMA, vindpmMV))
@@ -1527,69 +1546,78 @@ func (c *HotfixController) Step() (StepResult, error) {
 		// First run a brief 512 mA light-load probe so healthy high-voltage VINDPM
 		// peak-holding under load (e.g. 9.2 V on 20W PPS) is NOT mistaken for a true
 		// 11V -> 5V adapter voltage drop!
-		if c.HWVindpmEnabled && chg.VindpmActive && chg.VindpmMVApprox > 4500 {
-			now := c.now()
-			inProbeCooldown := !c.lastVindpmHoldProbeAt.IsZero() && now.Sub(c.lastVindpmHoldProbeAt) < c.vindpmProbeCooldown()
-			if !inProbeCooldown {
-				c.vindpmActStreak++
-				if c.vindpmActStreak >= 2 {
-					openVbusStillLow := true
-					if c.AppliedACL1MA > 512 {
-						origACL1 := uint16(EncodeACL1MA(c.AppliedACL1MA))
-						if _, okDrop, errDrop := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, 0x0200); errDrop == nil && okDrop {
-							c.sleep(c.vindpmProbeDelay())
-							probeInfo1, _, okP, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegInfo1)
-							if !c.aborted() {
-								_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, origACL1)
+		// Cooldown (lastVindpmHoldProbeAt) is strictly time-based and NEVER cleared on
+		// transient bit-13=0 boundary flickers, preventing periodic 512 mA pulsing.
+		now := c.now()
+		if c.HWVindpmEnabled && chg.VindpmActive {
+			c.lastVindpmActiveAt = now
+			c.vindpmClearStreak = 0
+			if chg.VindpmMVApprox > 4500 {
+				inProbeCooldown := !c.lastVindpmHoldProbeAt.IsZero() && now.Sub(c.lastVindpmHoldProbeAt) < c.vindpmProbeCooldown()
+				if !inProbeCooldown {
+					c.vindpmActStreak++
+					if c.vindpmActStreak >= 2 {
+						openVbusStillLow := true
+						if c.AppliedACL1MA > 512 {
+							origACL1 := uint16(EncodeACL1MA(c.AppliedACL1MA))
+							if _, okDrop, errDrop := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, 0x0200); errDrop == nil && okDrop {
+								c.sleep(c.vindpmProbeDelay())
+								probeInfo1, _, okP, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegInfo1)
+								if !c.aborted() {
+									_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, origACL1)
+								}
+								if okP && (probeInfo1&ISLInfo1VindpmActBit) == 0 {
+									openVbusStillLow = false
+								}
 							}
-							if okP && (probeInfo1&ISLInfo1VindpmActBit) == 0 {
-								openVbusStillLow = false
+						}
+						if !openVbusStillLow {
+							// Confirmed: VBUS_open >= VINDPM! HW VINDPM is intentionally
+							// holding peak voltage under load — keep 0x4B unchanged.
+							if chg.VindpmMVApprox > c.VbusFloorMV {
+								c.VbusFloorMV = chg.VindpmMVApprox
 							}
-						}
-					}
-					if !openVbusStillLow {
-						// Confirmed: VBUS_open >= VINDPM! HW VINDPM is intentionally
-						// holding peak voltage under load — keep 0x4B unchanged.
-						if chg.VindpmMVApprox > c.VbusFloorMV {
-							c.VbusFloorMV = chg.VindpmMVApprox
-						}
-						if !c.VindpmHoldVerified {
-							c.History = append(c.History, fmt.Sprintf("vindpm_hold_verified:vbus_ge_%dmV(probe_512mA_ok)", chg.VindpmMVApprox))
-						}
-						c.VindpmHoldVerified = true
-						c.lastVindpmHoldProbeAt = now
-						c.vindpmActStreak = 0
-					} else {
-						var nextMV int
-						switch {
-						case chg.VindpmMVApprox > 9600:
-							nextMV = 9200
-						case chg.VindpmMVApprox > 7600:
-							nextMV = 7500
-						case chg.VindpmMVApprox > 5500:
-							nextMV = 5460
-						default:
-							nextMV = 4440
-						}
-						if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(nextMV)); errW == nil && okW {
-							c.lastVindpmMV = nextMV
-							c.VindpmAutoMV = nextMV
-							c.VindpmHoldVerified = false
-							c.lastVindpmHoldProbeAt = time.Time{}
-							if c.VbusFloorMV > nextMV {
-								c.VbusFloorMV = 0
+							if !c.VindpmHoldVerified {
+								c.History = append(c.History, fmt.Sprintf("vindpm_hold_verified:vbus_ge_%dmV(probe_512mA_ok)", chg.VindpmMVApprox))
 							}
-							c.History = append(c.History, fmt.Sprintf("vindpm_auto_stepdown:%dmV->%dmV(probe_512mA_bit13)", chg.VindpmMVApprox, nextMV))
+							c.VindpmHoldVerified = true
+							c.lastVindpmHoldProbeAt = now
+							c.vindpmActStreak = 0
+						} else {
+							var nextMV int
+							switch {
+							case chg.VindpmMVApprox > 9600:
+								nextMV = 9200
+							case chg.VindpmMVApprox > 7600:
+								nextMV = 7500
+							case chg.VindpmMVApprox > 5500:
+								nextMV = 5460
+							default:
+								nextMV = 4440
+							}
+							if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(nextMV)); errW == nil && okW {
+								c.lastVindpmMV = nextMV
+								c.VindpmAutoMV = nextMV
+								c.VindpmHoldVerified = false
+								c.lastVindpmActiveAt = time.Time{}
+								c.lastVindpmHoldProbeAt = time.Time{}
+								if c.VbusFloorMV > nextMV {
+									c.VbusFloorMV = 0
+								}
+								c.History = append(c.History, fmt.Sprintf("vindpm_auto_stepdown:%dmV->%dmV(probe_512mA_bit13)", chg.VindpmMVApprox, nextMV))
+							}
+							c.vindpmActStreak = 0
 						}
-						c.vindpmActStreak = 0
 					}
 				}
 			}
 		} else {
 			c.vindpmActStreak = 0
 			if c.HWVindpmEnabled && !chg.VindpmActive {
-				c.VindpmHoldVerified = false
-				c.lastVindpmHoldProbeAt = time.Time{}
+				c.vindpmClearStreak++
+				if c.vindpmClearStreak >= 10 && !c.VindpmEngaged(false) {
+					c.VindpmHoldVerified = false
+				}
 				if chg.VindpmMVApprox > c.VbusFloorMV {
 					c.VbusFloorMV = chg.VindpmMVApprox
 				}

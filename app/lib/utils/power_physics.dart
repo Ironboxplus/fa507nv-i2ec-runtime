@@ -285,7 +285,9 @@ PowerEvaluation evaluateSnapshot(
           : vbusOpenV);
 
   var vindpmClamping = !isPreview
-      ? (isReview ? reviewSample.vindpmActive : s.chgVindpmActive)
+      ? (isReview
+          ? reviewSample.vindpmActive
+          : (s.chgVindpmActive || s.estInputVSource == 'vindpm_clamped'))
       : false;
   var vindpmChoked = false;
 

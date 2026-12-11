@@ -615,16 +615,40 @@ func TestVindpmLightLoadProbeHoldsPeakVoltageAndCustomInputVoltageEstimate(t *te
 	if estV < 9.0 || src != "vindpm_clamped" {
 		t.Fatalf("expected vindpm_clamped >=9V on custom PPS, got %.2fV (%s)", estV, src)
 	}
-	// When not actively clamping on custom PPS -> pps_inferred (~11V), NOT 5.0V!
+	// Transient 1-tick bit13=0 boundary flicker within 8s hysteresis MUST stay smoothly
+	// clamped (no 7.5V <-> 11V UI jitter) AND MUST NOT reset the 60s probe cooldown!
 	chg.VindpmActive = false
-	estV2, src2 := EstimateInputVoltage(ec, chg, cfg, ctrl)
-	if estV2 < 10.5 || src2 != "pps_inferred" {
-		t.Fatalf("expected pps_inferred ~11V on custom PPS, got %.2fV (%s)", estV2, src2)
+	estFlicker, srcFlicker := EstimateInputVoltage(ec, chg, cfg, ctrl)
+	if srcFlicker != "vindpm_clamped" || estFlicker > 9.5 {
+		t.Fatalf("boundary flicker jumped out of vindpm_clamped: %.2fV (%s)", estFlicker, srcFlicker)
+	}
+	// Simulate 6 cycles of boundary bit13 flickering (0 -> 1 -> 1) over 12 seconds:
+	// vindpm_hold_verified MUST remain logged only ONCE (zero 2-second probe storm!).
+	histBefore := len(ctrl.History)
+	for i := 0; i < 6; i++ {
+		now = now.Add(1 * time.Second)
+		bus.SourceV = 11.4 // briefly clears bit13
+		_, _ = ctrl.Step()
+		now = now.Add(1 * time.Second)
+		bus.SourceV = 10.9 // bit13 returns
+		_, _ = ctrl.Step()
+		_, _ = ctrl.Step()
+	}
+	if len(ctrl.History) != histBefore {
+		t.Fatalf("boundary flicker re-triggered 512mA probe during 60s cooldown! history=%v", ctrl.History[histBefore:])
 	}
 
-	// 2. Now simulate true adapter 5V fallback after probe cooldown elapses:
+	// After 10 seconds of continuous bit13=0 (past 8s hysteresis), EstimateInputVoltage
+	// smoothly releases back to pps_inferred (~11V), NOT 5.0V!
+	now = now.Add(10 * time.Second)
+	estV2, src2 := EstimateInputVoltage(ec, chg, cfg, ctrl)
+	if estV2 < 10.5 || src2 != "pps_inferred" {
+		t.Fatalf("expected pps_inferred ~11V on custom PPS after hysteresis, got %.2fV (%s)", estV2, src2)
+	}
+
+	// 2. Now simulate true adapter 5V fallback after 60s probe cooldown elapses:
 	// even at 512 mA, VBUS = 4.54 V < 9.22 V -> MUST step down 9200 -> 7500 -> 5460 -> 4440 mV!
-	now = now.Add(30 * time.Second)
+	now = now.Add(65 * time.Second)
 	bus.SourceV = 5.0
 	for _, wantMV := range []int{7500, 5460, 4440} {
 		_, _ = ctrl.Step()

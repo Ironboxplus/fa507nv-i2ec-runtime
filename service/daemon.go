@@ -71,7 +71,7 @@ func EstimateInputVoltage(ec ECState, chg ChargerStatus, cfg HotfixConfig, ctrl 
 	if !ctrl.ActiveInjected && ec.ActMV >= 4500 {
 		return math.Round(float64(ec.ActMV)/10.0) / 100.0, "ec_contract"
 	}
-	if ctrl.ActiveInjected && ctrl.HWVindpmEnabled && chg.VindpmActive && chg.VindpmMVApprox >= 4096 {
+	if ctrl.ActiveInjected && ctrl.HWVindpmEnabled && ctrl.VindpmEngaged(chg.VindpmActive) && chg.VindpmMVApprox >= 4096 {
 		return math.Round(float64(chg.VindpmMVApprox)/10.0) / 100.0, "vindpm_clamped"
 	}
 
@@ -1155,6 +1155,8 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 	d.ctrl.VindpmHoldVerified = false
 	d.ctrl.LastValidPDO = ECPDO{}
 	d.ctrl.vindpmActStreak = 0
+	d.ctrl.vindpmClearStreak = 0
+	d.ctrl.lastVindpmActiveAt = time.Time{}
 	d.ctrl.lastVindpmHoldProbeAt = time.Time{}
 	d.ctrl.IT8857IntAcks = 0
 	d.ctrl.lastSessionWasPPS = false
