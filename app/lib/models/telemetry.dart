@@ -31,7 +31,7 @@ class ProfileOption {
     ProfileOption(
       id: '5v',
       title: '5V 通用',
-      subtitle: '安全默认 · 普通 A→C / 未知 QC 头',
+      subtitle: '普通 A→C / 未知头',
       nominalV: 5.0,
       targetMa: 1800,
       vindpmMv: 4440,
@@ -40,7 +40,7 @@ class ProfileOption {
     ProfileOption(
       id: '5v-3a',
       title: '5V 3A 满载',
-      subtitle: '优质 QC / 5V 3A 头 · 已实机验证',
+      subtitle: '优质 QC / 5V 3A 头',
       nominalV: 5.0,
       targetMa: 2800,
       vindpmMv: 4440,
@@ -49,7 +49,7 @@ class ProfileOption {
     ProfileOption(
       id: '9v',
       title: '9V 诱骗',
-      subtitle: '外置 QC 9V 诱骗线 / 低功率 9V',
+      subtitle: 'QC 9V 诱骗线 / 低功 9V',
       nominalV: 9.0,
       targetMa: 2000,
       vindpmMv: 8190,
@@ -58,7 +58,7 @@ class ProfileOption {
     ProfileOption(
       id: '12v',
       title: '12V 诱骗',
-      subtitle: '外置 QC 12V 诱骗线 / 12V 输入',
+      subtitle: 'QC 12V 诱骗线 / 12V 输入',
       nominalV: 12.0,
       targetMa: 2000,
       vindpmMv: 10920,
@@ -67,16 +67,16 @@ class ProfileOption {
     ProfileOption(
       id: 'pps-20w',
       title: 'PPS 20W 稳态',
-      subtitle: '20W / 限功率 4.5A PPS 头 · 零过流稳充',
+      subtitle: '20W 限功 PPS 满载稳充',
       nominalV: 11.0,
-      targetMa: 1792,
-      vindpmMv: 7500,
-      estW: 19.7,
+      targetMa: 2048,
+      vindpmMv: 9200,
+      estW: 22.5,
     ),
     ProfileOption(
       id: 'pps-11v',
       title: 'PPS 11V 高功',
-      subtitle: '33W+ 实标 PPS 头 · 开硬件 VINDPM',
+      subtitle: '33W+ 实标 PPS 头',
       nominalV: 11.0,
       targetMa: 3800,
       vindpmMv: 8500,
@@ -100,6 +100,11 @@ class HistoryPoint {
     required this.gpd0,
     required this.icState,
     required this.estInputW,
+    this.estInputV = 0.0,
+    this.vindpmMv = 0,
+    this.vindpmActive = false,
+    this.learnedCapMa,
+    this.action = '',
   });
 
   final double t;
@@ -114,7 +119,12 @@ class HistoryPoint {
   final bool acok;
   final bool gpd0;
   final int icState;
+  final double estInputV;
   final double estInputW;
+  final int vindpmMv;
+  final bool vindpmActive;
+  final int? learnedCapMa;
+  final String action;
 
   factory HistoryPoint.fromJson(Map<String, dynamic> j) => HistoryPoint(
         t: _asDouble(j['t'], 0),
@@ -129,7 +139,12 @@ class HistoryPoint {
         acok: j['acok'] == true,
         gpd0: j['gpd0'] == true,
         icState: _asInt(j['ic_state'], 0),
+        estInputV: _asDouble(j['est_input_v'], 0),
         estInputW: _asDouble(j['est_input_w'], 0),
+        vindpmMv: _asInt(j['vindpm_mv'], 0),
+        vindpmActive: j['vindpm_active'] == true,
+        learnedCapMa: j['learned_cap_ma'] == null ? null : _asInt(j['learned_cap_ma'], 0),
+        action: (j['action'] ?? '').toString(),
       );
 }
 
@@ -138,14 +153,17 @@ class DaemonEvent {
     required this.ts,
     required this.level,
     required this.message,
+    this.epoch = 0,
   });
 
   final String ts;
+  final double epoch;
   final String level;
   final String message;
 
   factory DaemonEvent.fromJson(Map<String, dynamic> j) => DaemonEvent(
         ts: (j['ts'] ?? '').toString(),
+        epoch: _asDouble(j['epoch'], 0),
         level: (j['level'] ?? 'info').toString(),
         message: (j['message'] ?? '').toString(),
       );
@@ -187,6 +205,21 @@ class HotfixConfig {
   final int targetMa;
   final int vindpmMv;
   final double acokWaitS;
+
+  HotfixConfig copyWith({
+    bool? enabled,
+    String? profile,
+    int? targetMa,
+    int? vindpmMv,
+    double? acokWaitS,
+  }) =>
+      HotfixConfig(
+        enabled: enabled ?? this.enabled,
+        profile: profile ?? this.profile,
+        targetMa: targetMa ?? this.targetMa,
+        vindpmMv: vindpmMv ?? this.vindpmMv,
+        acokWaitS: acokWaitS ?? this.acokWaitS,
+      );
 
   factory HotfixConfig.fromJson(Map<String, dynamic> j) => HotfixConfig(
         enabled: j['enabled'] == true,
@@ -290,6 +323,7 @@ class PowerStatusSnapshot {
     required this.mockScenario,
     required this.isAdmin,
     required this.timestamp,
+    required this.epoch,
     required this.uptimeS,
     required this.action,
     required this.error,
@@ -302,11 +336,19 @@ class PowerStatusSnapshot {
     required this.activeInjected,
     required this.appliedAcl1Ma,
     required this.learnedCapMa,
+    this.pdReadMasked = false,
     this.tripped = false,
     this.tripReason = '',
     this.cooldownS = 0.0,
     this.hwVindpmEnabled = false,
     this.vindpmRelaxedMv = 0,
+    this.vindpmAutoMv = 0,
+    this.vbusFloorMv = 0,
+    this.vindpmHoldVerified = false,
+    this.it8857IntAcks = 0,
+    this.faultCount120s = 0,
+    this.estInputVSource = '',
+    this.lastValidPdo = const {},
     required this.estInputV,
     required this.estInputW,
     required this.classification,
@@ -326,6 +368,7 @@ class PowerStatusSnapshot {
   final String? mockScenario;
   final bool isAdmin;
   final String timestamp;
+  final double epoch;
   final double uptimeS;
   final String action;
   final String? error;
@@ -338,11 +381,19 @@ class PowerStatusSnapshot {
   final bool activeInjected;
   final int appliedAcl1Ma;
   final int? learnedCapMa;
+  final bool pdReadMasked;
   final bool tripped;
   final String tripReason;
   final double cooldownS;
   final bool hwVindpmEnabled;
   final int vindpmRelaxedMv;
+  final int vindpmAutoMv;
+  final int vbusFloorMv;
+  final bool vindpmHoldVerified;
+  final int it8857IntAcks;
+  final int faultCount120s;
+  final String estInputVSource;
+  final Map<String, dynamic> lastValidPdo;
   final double estInputV;
   final double estInputW;
   final ChargerClassification classification;
@@ -355,46 +406,59 @@ class PowerStatusSnapshot {
   final TestRunState testState;
   final List<DaemonEvent> events;
 
-  bool get gpd0 => ec['gpd0'] == true;
-  bool get pdinActive => ec['pdin_active'] == true;
-  bool get pdIntHigh => ec['pd_int_high'] == true;
-  bool get barrelAc => ec['barrel_ac'] == true;
-  bool get noacFlag => ec['r035e_noac'] == true;
-  int get ecState => _asInt(ec['state_05b7'], 0);
-  int get negW => _asInt(ec['neg_w'], 0);
-  int get actW => _asInt(ec['act_w'], 0);
-  int get actMv => _asInt(ec['act_mv'], 0);
-  int get actMa => _asInt(ec['act_ma'], 0);
-  int get portB => _asInt(ec['port_b'], 0);
-
-  bool get acok => charger['acok'] == true;
-  int get icStateBits => _asInt(charger['state_bits'], 0);
-  String get icStateLabel => (charger['state_label'] ?? '—').toString();
-  int get acl1Ma => _asInt(charger['acl1_ma'], 0);
-  int? get acl2Ma => charger['acl2_ma'] == null ? null : _asInt(charger['acl2_ma'], 0);
-  int get chgCurMa => _asInt(charger['chg_cur_ma'], 0);
-  int? get maxVsysMv => charger['max_vsys_mv'] == null ? null : _asInt(charger['max_vsys_mv'], 0);
-  int? get acprochotMa => charger['acprochot_ma'] == null ? null : _asInt(charger['acprochot_ma'], 0);
-  int get vindpmMvApprox => _asInt(charger['vindpm_mv_approx'], 4096);
-  String get info1Hex => (charger['info1'] ?? '—').toString();
-  String get info2Hex => (charger['info2'] ?? '—').toString();
-  String get vindpmHex => (charger['vindpm'] ?? '—').toString();
-  String get control0Hex => (charger['control0'] ?? '—').toString();
-  bool get hwVindpmActive => charger['hw_vindpm_active'] == true;
-
-  double get netW => _asDouble(battery['net_w'], 0.0);
-  int get currentMa => _asInt(battery['current_ma'], 0);
-  int get voltageMv => _asInt(battery['voltage_mv'], 0);
-  int get remMah => _asInt(battery['rem_mah'], 0);
-  int? get fullMah => battery['full_mah'] == null ? null : _asInt(battery['full_mah'], 0);
-  int? get designMah => battery['design_mah'] == null ? null : _asInt(battery['design_mah'], 0);
-  int? get percent => battery['percent'] == null ? null : _asInt(battery['percent'], 0);
-  bool? get osAcOnline => battery['os_ac_online'] as bool?;
-
   bool get isMock => mode == 'mock';
+  bool get isOfflinePreview => mode == 'replay';
+
+  // Convenient typed telemetry accessors
+  double get batNetW => _asDouble(battery['net_w'], 0.0);
+  int get batCurrentMa => _asInt(battery['current_ma'], 0);
+  int get batVoltageMv => _asInt(battery['voltage_mv'], 15800);
+  int get batRemMah => _asInt(battery['rem_mah'], 0);
+  int get batFullMah => _asInt(battery['full_mah'], 4636);
+  int get batPercent {
+    final p = battery['percent'];
+    if (p != null) return _asInt(p, 0);
+    if (batFullMah > 0) return ((batRemMah * 100) / batFullMah).round().clamp(0, 100);
+    return 0;
+  }
+
+  int get chgAcl1Ma => _asInt(charger['acl1_ma'], 512);
+  int get chgCurMa => _asInt(charger['chg_cur_ma'], 0);
+  bool get chgAcok => charger['acok'] == true;
+  bool get chgVindpmActive => charger['vindpm_active'] == true;
+  bool get chgHwVindpmActive => charger['hw_vindpm_active'] == true;
+  int get chgVindpmMvApprox => _asInt(charger['vindpm_mv_approx'], config.vindpmMv);
+  String get chgStateLabel => (charger['state_label'] ?? '待机').toString();
+
+  bool get ecGpd0 => ec['gpd0'] == true;
+  bool get ecBarrelAc => ec['barrel_ac'] == true;
+  bool get ecPdinActive => ec['pdin_active'] == true;
+  int get ecPortB => _asInt(ec['port_b'], 0);
+  bool get ecIsPd => (ecPortB & 0x40) != 0 || pdReadMasked;
+  bool get ecIsOtg => (ecPortB & 0x08) != 0;
+  int get ecActW => _asInt(ec['act_w'], 0);
+  int get ecActMv => _asInt(ec['act_mv'], 0);
+  int get ecActMa => _asInt(ec['act_ma'], 0);
+  int get ecState05b7 => _asInt(ec['state_05b7'], 0);
+
+  Map<String, dynamic> get activePdo {
+    final livePdo = _asMap(ec['pdo']);
+    if (livePdo['valid'] == true) return livePdo;
+    if (lastValidPdo['valid'] == true) return lastValidPdo;
+    return livePdo;
+  }
+
+  bool get pdoValid => activePdo['valid'] == true;
+  int get pdoMaxMv => _asInt(activePdo['max_mv'], 0);
+  int get pdoMinMv => _asInt(activePdo['min_mv'], 0);
+  int get pdoMaxMa => _asInt(activePdo['max_ma'], 0);
+  String get pdoType => (activePdo['type'] ?? 'none').toString();
+
+  int get interlocksPassedCount => interlocks.values.where((v) => v).length;
+  int get interlocksTotalCount => interlocks.isEmpty ? 8 : interlocks.length;
 
   factory PowerStatusSnapshot.fromJson(Map<String, dynamic> j) {
-    final ic = _asMap(j['isl9238c_id']);
+    final idMap = _asMap(j['isl9238c_id']);
     final pawn = _asMap(j['pawnio']);
     final ctrl = _asMap(j['controller']);
     final rawInterlocks = _asMap(j['interlocks']);
@@ -410,29 +474,38 @@ class PowerStatusSnapshot {
             .toList();
     final rawEvents = (j['events'] as List?) ?? const [];
     return PowerStatusSnapshot(
-      version: (j['version'] ?? '2.1.1').toString(),
+      version: (j['version'] ?? '2.1.2').toString(),
       mode: (j['mode'] ?? 'live').toString(),
       runtimeKind: (j['runtime_kind'] ?? 'console').toString(),
       mockScenario: j['mock_scenario']?.toString(),
       isAdmin: j['is_admin'] == true,
       timestamp: (j['timestamp'] ?? '').toString(),
-      uptimeS: _asDouble(j['uptime_s'], 0),
+      epoch: _asDouble(j['epoch'], 0.0),
+      uptimeS: _asDouble(j['uptime_s'], 0.0),
       action: (j['action'] ?? 'idle').toString(),
       error: j['error']?.toString(),
-      mfrId: (ic['mfr'] ?? '—').toString(),
-      devId: (ic['dev'] ?? '—').toString(),
-      icIdOk: ic['ok'] == true,
-      pawnioDll: (pawn['dll'] ?? '—').toString(),
-      pawnioModule: (pawn['module'] ?? '—').toString(),
+      mfrId: (idMap['mfr'] ?? '—').toString(),
+      devId: (idMap['dev'] ?? '—').toString(),
+      icIdOk: idMap['ok'] == true,
+      pawnioDll: (pawn['dll'] ?? '').toString(),
+      pawnioModule: (pawn['module'] ?? '').toString(),
       config: HotfixConfig.fromJson(_asMap(j['config'])),
       activeInjected: ctrl['active_injected'] == true,
       appliedAcl1Ma: _asInt(ctrl['applied_acl1_ma'], 0),
       learnedCapMa: ctrl['learned_cap_ma'] == null ? null : _asInt(ctrl['learned_cap_ma'], 0),
+      pdReadMasked: ctrl['pd_read_masked'] == true,
       tripped: ctrl['tripped'] == true,
       tripReason: (ctrl['trip_reason'] ?? '').toString(),
       cooldownS: _asDouble(ctrl['cooldown_s'], 0.0),
       hwVindpmEnabled: ctrl['hw_vindpm_enabled'] == true,
       vindpmRelaxedMv: _asInt(ctrl['vindpm_relaxed_mv'], 0),
+      vindpmAutoMv: _asInt(ctrl['vindpm_auto_mv'], 0),
+      vbusFloorMv: _asInt(ctrl['vbus_floor_mv'], 0),
+      vindpmHoldVerified: ctrl['vindpm_hold_verified'] == true,
+      it8857IntAcks: _asInt(ctrl['it8857_int_acks'], 0),
+      faultCount120s: _asInt(ctrl['fault_count_120s'], 0),
+      estInputVSource: (ctrl['est_input_v_source'] ?? '').toString(),
+      lastValidPdo: _asMap(ctrl['last_valid_pdo']),
       estInputV: _asDouble(ctrl['est_input_v'], 5.0),
       estInputW: _asDouble(ctrl['est_input_w'], 0.0),
       classification: ChargerClassification.fromJson(_asMap(j['classification'])),
@@ -450,15 +523,16 @@ class PowerStatusSnapshot {
     );
   }
 
-  /// Replay sample grounded in actual FA507NV.318 live QC 2800mA capture (`hotfix-qc-2800.json`).
-  static PowerStatusSnapshot sampleCapturedQc() => PowerStatusSnapshot(
-        version: '2.1.1',
+  /// Offline preview snapshot grounded in live FA507NV PPS 20W capture.
+  static PowerStatusSnapshot sampleCapturedPps() => PowerStatusSnapshot(
+        version: '2.1.2',
         mode: 'replay',
         runtimeKind: 'offline_preview',
-        mockScenario: 'captured_qc_2800ma',
+        mockScenario: 'captured_pps_20w',
         isAdmin: false,
-        timestamp: '2026-12-07 20:59:04 (实机录屏回放)',
-        uptimeS: 20.0,
+        timestamp: '2026-12-12 04:25:06 (实机捕获预览)',
+        epoch: 1797020706.0,
+        uptimeS: 858.6,
         action: 'holding',
         error: null,
         mfrId: '0x0049',
@@ -468,20 +542,27 @@ class PowerStatusSnapshot {
         pawnioModule: 'embedded:LpcIO.bin',
         config: const HotfixConfig(
           enabled: true,
-          profile: '5v-3a',
-          targetMa: 2800,
-          vindpmMv: 4440,
+          profile: 'pps-20w',
+          targetMa: 2048,
+          vindpmMv: 9200,
           acokWaitS: 3.0,
         ),
         activeInjected: true,
-        appliedAcl1Ma: 2800,
+        appliedAcl1Ma: 2048,
         learnedCapMa: null,
-        estInputV: 5.0,
-        estInputW: 14.0,
+        pdReadMasked: true,
+        hwVindpmEnabled: true,
+        vindpmAutoMv: 0,
+        vbusFloorMv: 9216,
+        vindpmHoldVerified: true,
+        it8857IntAcks: 86,
+        estInputVSource: 'pps_inferred',
+        estInputV: 10.6,
+        estInputW: 21.7,
         classification: const ChargerClassification(
-          code: 'patched_5v_qc',
-          label: 'QC / 5V 升压供电中 · 2800 mA（离线预览）',
-          detail: '基于 FA507NV.318 实机捕获样本展示；启动提权守护进程后立即切为实时硬件数据。',
+          code: 'patched_pps',
+          label: 'PPS 合约已接管 · 2048 mA（离线预览）',
+          detail: '当前为离线实机样本预览；启动系统服务后将自动切换为实时硬件遥测。',
           tone: 'emerald',
         ),
         ec: const {
@@ -494,48 +575,60 @@ class PowerStatusSnapshot {
           'it8857_present': true,
           'barrel_ac': false,
           'chg_disabled': false,
-          'port_b': 0x80,
-          'port_b_hex': '0x80',
+          'port_b': 0xC0,
+          'port_b_hex': '0xc0',
           'state_05b7': 2,
           'neg_w': 15,
           'act_w': 15,
           'act_mv': 5000,
           'act_ma': 1500,
-          'flags_03b7': 0x06,
-          'flags_03b7_hex': '0x06',
           'r035e_noac': true,
           'r035e_hex': '0x01',
           'r03bd_hex': '0x06',
-          'r1604_hex': '0xbf',
+          'r1604_hex': '0xff',
           'r1605_hex': '0x9f',
-          'r160a_hex': '0xff',
+          'r160a_hex': '0xfd',
           'smbus4_paused': false,
+          'port_b_sink_connected': true,
+          'hardware_safe_to_patch': true,
+          'pdo': {
+            'valid': true,
+            'type': 'pps_apdo',
+            'min_mv': 3300,
+            'max_mv': 11000,
+            'max_ma': 4500,
+            'max_w': 49,
+            'raw_hex': '0xc0dc215a',
+          },
         },
         charger: const {
           'info1': '0xc026',
           'info2': '0x4536',
+          'control0': '0x0060',
+          'hw_vindpm_active': true,
           'acok': true,
           'state_bits': 1,
           'state_label': 'Boost 升压',
-          'acl1_ma': 2800,
-          'acl2_ma': 6080,
+          'acl1_ma': 2048,
+          'acl2_ma': 5372,
           'chg_cur_ma': 600,
           'max_vsys_mv': 16936,
-          'acprochot_ma': 4736,
-          'vindpm': '0x0d00',
-          'vindpm_mv_approx': 4437,
+          'acprochot_ma': 3456,
+          'vindpm': '0x1b00',
+          'vindpm_mv_approx': 9216,
+          'vindpm_active': false,
         },
-        it8857: const {'0xb0': '0x00', '0xb1': '0x01'},
+        it8857: const {'0xb0': '0x00', '0xb1': '0x03'},
         battery: const {
           'acin_flag': true,
-          'current_ma': -2366,
-          'rem_mah': 3525,
-          'full_mah': 4630,
-          'design_mah': 5845,
-          'voltage_mv': 15470,
-          'net_w': -36.60,
-          'percent': 76,
           'os_ac_online': false,
+          'current_ma': -898,
+          'voltage_mv': 15920,
+          'rem_mah': 4045,
+          'full_mah': 4636,
+          'design_mah': 5675,
+          'percent': 87,
+          'net_w': -14.3,
         },
         interlocks: const {
           'h2ram_signature': true,
@@ -548,67 +641,71 @@ class PowerStatusSnapshot {
           'smbus4_lock_clean': true,
         },
         profiles: ProfileOption.defaults,
-        testState: const TestRunState(
-          running: false,
-          phase: 'done',
-          progress: 1.0,
-          summary: 'ACL1=2800mA · 净功率 -49.3W → -36.6W (+12.7W) · Vbat峰值 +234mV',
-        ),
+        testState: const TestRunState(running: false, phase: 'idle', progress: 0),
         events: const [
-          DaemonEvent(ts: '20:58:45', level: 'info', message: 'inject_soft_start_15w'),
-          DaemonEvent(ts: '20:58:46', level: 'ok', message: 'acok_ready_poll:5 (1.25s)'),
-          DaemonEvent(ts: '20:58:50', level: 'ok', message: 'ramped:2800mA:vindpm=0x0d00'),
+          DaemonEvent(
+            ts: '04:23:20',
+            epoch: 1797020600.0,
+            level: 'ok',
+            message: 'vindpm_hold_verified:vbus_ge_9216mV(probe_512mA_ok)',
+          ),
+          DaemonEvent(
+            ts: '04:24:06',
+            epoch: 1797020646.0,
+            level: 'ok',
+            message: 'ramped:2048mA:vindpm=0x1b00',
+          ),
+          DaemonEvent(
+            ts: '04:24:48',
+            epoch: 1797020688.0,
+            level: 'info',
+            message: '配置更新: 档位=pps-20w 目标=2048mA VINDPM=9200mV',
+          ),
         ],
       );
 
-  static List<HistoryPoint> sampleCapturedHistory() {
-    const raw = <(String, double, int, int, int, bool)>[
-      ('20:58:41', -49.15, -3238, 15180, 512, false),
-      ('20:58:42', -49.29, -3238, 15221, 512, false),
-      ('20:58:43', -49.67, -3243, 15316, 512, false),
-      ('20:58:44', -49.37, -3224, 15312, 512, false),
-      ('20:58:45', -49.16, -3211, 15310, 512, false),
-      ('20:58:46', -48.61, -3184, 15266, 768, true),
-      ('20:58:47', -48.78, -3180, 15340, 1024, true),
-      ('20:58:48', -48.84, -3180, 15357, 1536, true),
-      ('20:58:49', -48.24, -3145, 15394, 2048, true),
-      ('20:58:50', -47.86, -3104, 15420, 2800, true),
-      ('20:58:52', -45.91, -2967, 15474, 2800, true),
-      ('20:58:53', -43.75, -2827, 15477, 2800, true),
-      ('20:58:55', -42.88, -2773, 15465, 2800, true),
-      ('20:58:56', -41.22, -2664, 15473, 2800, true),
-      ('20:58:58', -40.46, -2613, 15484, 2800, true),
-      ('20:58:59', -39.06, -2524, 15477, 2800, true),
-      ('20:59:01', -37.86, -2442, 15502, 2800, true),
-      ('20:59:02', -37.39, -2415, 15481, 2800, true),
-      ('20:59:04', -36.60, -2366, 15470, 2800, true),
+  static List<HistoryPoint> sampleHistory() {
+    const baseEpoch = 1797020586.0;
+    const netWSeries = <double>[
+      -15.6, -15.4, -15.2, -15.0, -14.9, -15.1, -14.8, -14.5, -14.3, -14.4,
+      -14.2, -14.0, -13.8, -13.9, -14.1, -14.4, -14.6, -14.3, -14.2, -14.0,
+      -13.7, -13.5, -13.2, -12.9, -12.7, -12.5, -12.8, -13.1, -13.5, -13.8,
+      -14.0, -14.2, -14.3, -14.1, -14.3, -14.3,
     ];
-    return [
-      for (var i = 0; i < raw.length; i++)
-        HistoryPoint(
-          t: i.toDouble(),
-          ts: raw[i].$1,
-          netW: raw[i].$2,
-          currentMa: raw[i].$3,
-          voltageMv: raw[i].$4,
-          remMah: 3541 - i,
-          percent: 76,
-          acl1Ma: raw[i].$5,
-          chgCurMa: raw[i].$6 ? 600 : 0,
-          acok: raw[i].$6,
-          gpd0: raw[i].$6,
-          icState: raw[i].$6 ? 1 : 0,
-          estInputW: raw[i].$6 ? raw[i].$5 * 5.0 / 1000.0 : 0.0,
-        ),
-    ];
+    return List<HistoryPoint>.generate(netWSeries.length, (i) {
+      final t = baseEpoch + i * 3.4;
+      final totalSec = (4 * 3600 + 22 * 60 + 50) + (i * 3.4).round();
+      final hh = (totalSec ~/ 3600) % 24;
+      final mm = (totalSec % 3600) ~/ 60;
+      final ss = totalSec % 60;
+      final ts = '${hh.toString().padLeft(2, '0')}:${mm.toString().padLeft(2, '0')}:${ss.toString().padLeft(2, '0')}';
+      final w = netWSeries[i];
+      final mv = 15950 - (i % 5) * 14 - (w < -14.8 ? 45 : 0);
+      return HistoryPoint(
+        t: t,
+        ts: ts,
+        netW: w,
+        currentMa: ((w * 1000) / (mv / 1000.0)).round(),
+        voltageMv: mv,
+        remMah: 4045,
+        percent: 87,
+        acl1Ma: 2048,
+        chgCurMa: 600,
+        acok: true,
+        gpd0: true,
+        icState: 1,
+        estInputV: 10.6,
+        estInputW: 21.7,
+        vindpmMv: 9216,
+        vindpmActive: i >= 2 && i <= 5,
+        action: 'holding',
+      );
+    });
   }
 }
 
-Map<String, dynamic> _asMap(dynamic v) {
-  if (v is Map<String, dynamic>) return v;
-  if (v is Map) return Map<String, dynamic>.from(v);
-  return <String, dynamic>{};
-}
+Map<String, dynamic> _asMap(dynamic v) =>
+    v is Map ? Map<String, dynamic>.from(v) : const <String, dynamic>{};
 
 int _asInt(dynamic v, int fallback) {
   if (v is int) return v;

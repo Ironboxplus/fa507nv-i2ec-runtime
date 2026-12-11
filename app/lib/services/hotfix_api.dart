@@ -7,6 +7,10 @@ class HotfixApiClient {
   HotfixApiClient({this.host = '127.0.0.1', this.port = 18787});
 
   static const serviceName = 'FA507NVPowerService';
+  static const serviceCandidates = <String>[
+    'FA507NVPowerService',
+    'FA507NVPowerSvc',
+  ];
 
   String host;
   int port;
@@ -14,12 +18,19 @@ class HotfixApiClient {
   Uri _uri(String path, [Map<String, String>? query]) =>
       Uri(scheme: 'http', host: host, port: port, path: path, queryParameters: query);
 
+  HttpClient _createClient(Duration timeout) {
+    final client = HttpClient()
+      ..connectionTimeout = timeout
+      ..findProxy = (_) => 'DIRECT';
+    return client;
+  }
+
   Future<Map<String, dynamic>> _getJson(
     String path, {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 2),
   }) async {
-    final client = HttpClient()..connectionTimeout = timeout;
+    final client = _createClient(timeout);
     try {
       final req = await client.getUrl(_uri(path, query)).timeout(timeout);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -43,7 +54,7 @@ class HotfixApiClient {
     Map<String, dynamic> payload, {
     Duration timeout = const Duration(seconds: 8),
   }) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    final client = _createClient(const Duration(seconds: 2));
     try {
       final req = await client.postUrl(_uri(path)).timeout(timeout);
       final bytes = utf8.encode(jsonEncode(payload));
@@ -119,7 +130,7 @@ class HotfixApiClient {
     return (json['path'] ?? json['filename'] ?? 'saved').toString();
   }
 
-  Future<void> startControlledTest({double durationS = 15.0}) async {
+  Future<void> startControlledTest({double durationS = 20.0}) async {
     await _postJson('/api/action/test', {'duration_s': durationS});
   }
 
@@ -132,7 +143,7 @@ class HotfixApiClient {
     await _postJson('/api/action/shutdown', {});
   }
 
-  /// Locate bundled standalone `fa507nv_power_service.exe` (works inside single-EXE bundle & installed ProgramData).
+  /// Locate bundled standalone `fa507nv_power_service.exe` (works inside bundle & ProgramData).
   static File? findServiceExe() {
     final exeDir = File(Platform.resolvedExecutable).parent;
     final cwd = Directory.current;
@@ -144,6 +155,7 @@ class HotfixApiClient {
       '${cwd.path}${sep}service${sep}fa507nv_power_service.exe',
       '${cwd.path}${sep}fa507nv_power_service.exe',
       '${cwd.parent.path}${sep}dist${sep}service${sep}fa507nv_power_service.exe',
+      '$programData${sep}FA507NVPowerConsole${sep}fa507nv_power_service_v2.exe',
       '$programData${sep}FA507NVPowerConsole${sep}fa507nv_power_service.exe',
     ];
     for (final p in candidates) {
@@ -153,57 +165,62 @@ class HotfixApiClient {
     return null;
   }
 
-  /// Query Windows SCM directly via `sc.exe` (requires ZERO UAC and works even when service is stopped).
+  /// Query Windows SCM directly via `sc.exe` (ZERO UAC, probes both FA507NVPowerService & FA507NVPowerSvc).
   Future<WindowsServiceInfo> queryWindowsServiceLocal() async {
     if (!Platform.isWindows) {
       return WindowsServiceInfo.unknown;
     }
-    try {
-      final q = await Process.run('sc.exe', ['query', serviceName]);
-      if (q.exitCode != 0) {
-        return const WindowsServiceInfo(
-          serviceName: serviceName,
-          displayName: 'FA507NV USB-C Power Service',
-          installed: false,
-          running: false,
-          state: 'NotInstalled',
-        );
-      }
-      final out = q.stdout.toString();
-      var state = 'Stopped';
-      if (out.contains('RUNNING') || out.contains('4  ')) {
-        state = 'Running';
-      } else if (out.contains('START_PENDING') || out.contains('2  ')) {
-        state = 'StartPending';
-      } else if (out.contains('STOP_PENDING') || out.contains('3  ')) {
-        state = 'StopPending';
-      }
-
-      var binPath = '';
-      var startType = '';
-      final qc = await Process.run('sc.exe', ['qc', serviceName]);
-      if (qc.exitCode == 0) {
-        final qcText = qc.stdout.toString();
-        final binMatch = RegExp(r'BINARY_PATH_NAME\s*:\s*(.+)').firstMatch(qcText);
-        if (binMatch != null) binPath = binMatch.group(1)!.trim();
-        final stMatch = RegExp(r'START_TYPE\s*:\s*\d+\s+(\S+)').firstMatch(qcText);
-        if (stMatch != null) {
-          final raw = stMatch.group(1)!.trim();
-          startType = raw.contains('AUTO') ? 'Automatic' : (raw.contains('DEMAND') ? 'Manual' : raw);
+    WindowsServiceInfo? fallback;
+    for (final candidate in serviceCandidates) {
+      try {
+        final q = await Process.run('sc.exe', ['query', candidate]);
+        if (q.exitCode != 0) continue;
+        final out = q.stdout.toString();
+        var state = 'Stopped';
+        if (out.contains('RUNNING') || out.contains('4  ')) {
+          state = 'Running';
+        } else if (out.contains('START_PENDING') || out.contains('2  ')) {
+          state = 'StartPending';
+        } else if (out.contains('STOP_PENDING') || out.contains('3  ')) {
+          state = 'StopPending';
         }
-      }
-      return WindowsServiceInfo(
-        serviceName: serviceName,
-        displayName: 'FA507NV USB-C Power Service',
-        installed: true,
-        running: state == 'Running',
-        state: state,
-        startType: startType,
-        binPath: binPath,
-      );
-    } catch (_) {
-      return WindowsServiceInfo.unknown;
+
+        var binPath = '';
+        var startType = '';
+        final qc = await Process.run('sc.exe', ['qc', candidate]);
+        if (qc.exitCode == 0) {
+          final qcText = qc.stdout.toString();
+          final binMatch = RegExp(r'BINARY_PATH_NAME\s*:\s*(.+)').firstMatch(qcText);
+          if (binMatch != null) binPath = binMatch.group(1)!.trim();
+          final stMatch = RegExp(r'START_TYPE\s*:\s*\d+\s+(\S+)').firstMatch(qcText);
+          if (stMatch != null) {
+            final raw = stMatch.group(1)!.trim();
+            startType = raw.contains('AUTO')
+                ? 'Automatic'
+                : (raw.contains('DEMAND') ? 'Manual' : raw);
+          }
+        }
+        final info = WindowsServiceInfo(
+          serviceName: candidate,
+          displayName: 'FA507NV USB-C Power Service',
+          installed: true,
+          running: state == 'Running',
+          state: state,
+          startType: startType,
+          binPath: binPath,
+        );
+        if (info.running) return info;
+        fallback ??= info;
+      } catch (_) {}
     }
+    if (fallback != null) return fallback;
+    return const WindowsServiceInfo(
+      serviceName: serviceName,
+      displayName: 'FA507NV USB-C Power Service',
+      installed: false,
+      running: false,
+      state: 'NotInstalled',
+    );
   }
 
   /// Invoke `fa507nv_power_service.exe <action>` elevated via UAC and wait for completion.
@@ -217,48 +234,30 @@ class HotfixApiClient {
     }
     final exe = findServiceExe();
     if (exe == null) {
-      return '未找到 fa507nv_power_service.exe（请确认使用完整单文件版或将其放在 service 目录）';
+      throw StateError('未找到 fa507nv_power_service.exe，请确保与客户端在同一目录或重新下载发行包。');
     }
-    final psExe = exe.path.replaceAll("'", "''");
-    final workDir = exe.parent.path.replaceAll("'", "''");
-    final argStr = action == 'install' ? '$action --port $port' : action;
-    final res = await Process.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      "\$p = Start-Process -FilePath '$psExe' -ArgumentList '$argStr' -WorkingDirectory '$workDir' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit \$p.ExitCode",
-    ]);
+
+    final escapedExe = exe.path.replaceAll("'", "''");
+    final args = action == 'install' ? "'install','--port','$port'" : "'$action'";
+    final ps =
+        "\$p = Start-Process -FilePath '$escapedExe' -ArgumentList @($args) -Verb RunAs -Wait -PassThru; exit \$p.ExitCode";
+
+    final res = await Process.run(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps],
+    );
     if (res.exitCode != 0) {
       final err = res.stderr.toString().trim();
-      if (err.contains('canceled') || err.contains('取消')) {
-        return '已取消 UAC 授权';
-      }
-      return '服务操作 $action 返回退出码 ${res.exitCode}（可查看 C:\\ProgramData\\FA507NVPowerConsole\\service.log）';
+      throw StateError(err.isEmpty ? '服务操作退出码 ${res.exitCode}（可能取消了 UAC 授权）' : err);
     }
-    final labels = <String, String>{
-      'install': '已安装并启动系统服务 $serviceName（开机自动运行，无需 UAC）',
-      'uninstall': '已停止并卸载系统服务 $serviceName',
-      'start': '已启动系统服务 $serviceName',
-      'stop': '已停止系统服务 $serviceName（EC 已自动恢复原厂状态）',
-      'restart': '已重启系统服务 $serviceName',
-    };
-    return labels[action] ?? '操作完成: $action';
-  }
 
-  /// Launch bundled service binary in unprivileged mock mode (zero UAC, zero Python).
-  Future<String> launchMockService() async {
-    if (!Platform.isWindows) {
-      return '仅 Windows 支持一键启动模拟后端';
-    }
-    final exe = findServiceExe();
-    if (exe == null) {
-      return '未找到 fa507nv_power_service.exe';
-    }
-    await Process.start(
-      exe.path,
-      ['run', '--mode', 'mock', '--port', '$port'],
-      workingDirectory: exe.parent.path,
-      mode: ProcessStartMode.detached,
-    );
-    return '已启动内置模拟后端 (127.0.0.1:$port · 无需 UAC)';
+    const labels = {
+      'install': '已安装并启动 Windows 后台服务（开机自启）',
+      'uninstall': '已卸载 Windows 后台服务',
+      'start': '已启动 Windows 后台服务',
+      'stop': '已停止 Windows 后台服务',
+      'restart': '已重启 Windows 后台服务',
+    };
+    return labels[action]!;
   }
 }

@@ -30,19 +30,110 @@ type DaemonEvent struct {
 }
 
 type HistoryPoint struct {
-	T         float64 `json:"t"`
-	TS        string  `json:"ts"`
-	NetW      float64 `json:"net_w"`
-	CurrentMA int     `json:"current_ma"`
-	VoltageMV int     `json:"voltage_mv"`
-	RemMAh    int     `json:"rem_mah"`
-	Percent   *int    `json:"percent"`
-	ACL1MA    int     `json:"acl1_ma"`
-	ChgCurMA  int     `json:"chg_cur_ma"`
-	ACOK      bool    `json:"acok"`
-	GPD0      bool    `json:"gpd0"`
-	ICState   int     `json:"ic_state"`
-	EstInputW float64 `json:"est_input_w"`
+	T            float64 `json:"t"`
+	TS           string  `json:"ts"`
+	NetW         float64 `json:"net_w"`
+	CurrentMA    int     `json:"current_ma"`
+	VoltageMV    int     `json:"voltage_mv"`
+	RemMAh       int     `json:"rem_mah"`
+	Percent      *int    `json:"percent"`
+	ACL1MA       int     `json:"acl1_ma"`
+	ChgCurMA     int     `json:"chg_cur_ma"`
+	ACOK         bool    `json:"acok"`
+	GPD0         bool    `json:"gpd0"`
+	ICState      int     `json:"ic_state"`
+	EstInputV    float64 `json:"est_input_v"`
+	EstInputW    float64 `json:"est_input_w"`
+	VindpmMV     int     `json:"vindpm_mv"`
+	VindpmActive bool    `json:"vindpm_active"`
+	LearnedCapMA *int    `json:"learned_cap_ma,omitempty"`
+	Action       string  `json:"action,omitempty"`
+}
+
+// EstimateInputVoltage returns the best physically grounded VBUS estimate (V)
+// and its provenance tag, avoiding misleading 5 V defaults on custom PPS profiles.
+func EstimateInputVoltage(ec ECState, chg ChargerStatus, cfg HotfixConfig, ctrl *HotfixController) (float64, string) {
+	if !ec.GPD0 || !chg.ACOK {
+		if ec.ActMV >= 4500 && !ctrl.ActiveInjected {
+			return math.Round(float64(ec.ActMV)/10.0) / 100.0, "ec_contract"
+		}
+		if ec.PDO.Valid && ec.PDO.MaxMV >= 4500 {
+			return math.Round(float64(ec.PDO.MaxMV)/10.0) / 100.0, "pdo"
+		}
+		if ctrl.LastValidPDO.Valid && ctrl.LastValidPDO.MaxMV >= 4500 {
+			return math.Round(float64(ctrl.LastValidPDO.MaxMV)/10.0) / 100.0, "pdo_cached"
+		}
+		if pm, ok := FindProfile(cfg.Profile); ok {
+			return pm.NominalV, "profile"
+		}
+		return 5.0, "default"
+	}
+	if !ctrl.ActiveInjected && ec.ActMV >= 4500 {
+		return math.Round(float64(ec.ActMV)/10.0) / 100.0, "ec_contract"
+	}
+	if ctrl.ActiveInjected && ctrl.HWVindpmEnabled && chg.VindpmActive && chg.VindpmMVApprox >= 4096 {
+		return math.Round(float64(chg.VindpmMVApprox)/10.0) / 100.0, "vindpm_clamped"
+	}
+
+	var v float64
+	var src string
+	switch {
+	case ec.PDO.Valid && ec.PDO.MaxMV >= 4500:
+		v = float64(ec.PDO.MaxMV) / 1000.0
+		src = "pdo"
+	case ctrl.LastValidPDO.Valid && ctrl.LastValidPDO.MaxMV >= 4500:
+		v = float64(ctrl.LastValidPDO.MaxMV) / 1000.0
+		src = "pdo_cached"
+	default:
+		if pm, ok := FindProfile(cfg.Profile); ok {
+			v = pm.NominalV
+			src = "profile"
+		} else {
+			isPD := (ec.PortB&0x40) != 0 || ctrl.PDReadMasked
+			if isPD {
+				v = 11.0
+				src = "pps_inferred"
+			} else {
+				refMV := ctrl.VbusFloorMV
+				if cfg.VindpmMV > refMV {
+					refMV = cfg.VindpmMV
+				}
+				switch {
+				case refMV >= 10000:
+					v = 12.0
+				case refMV >= 7200:
+					v = 9.0
+				default:
+					v = 5.0
+				}
+				src = "vindpm_inferred"
+			}
+		}
+	}
+
+	if ctrl.ActiveInjected && ctrl.VindpmAutoMV > 0 {
+		switch {
+		case ctrl.VindpmAutoMV <= 4500 && v > 5.0:
+			v = 5.0
+			src = "vindpm_stepdown"
+		case ctrl.VindpmAutoMV <= 5600 && v > 7.5:
+			v = 7.5
+			src = "vindpm_stepdown"
+		case ctrl.VindpmAutoMV <= 7600 && v > 9.0:
+			v = 9.0
+			src = "vindpm_stepdown"
+		}
+	}
+
+	floorMV := ctrl.VbusFloorMV
+	if ctrl.HWVindpmEnabled && !chg.VindpmActive && chg.VindpmMVApprox > floorMV {
+		floorMV = chg.VindpmMVApprox
+	}
+	if floorMV > 0 && float64(floorMV)/1000.0 > v {
+		v = float64(floorMV) / 1000.0
+		src = "vbus_floor"
+	}
+	return math.Round(v*100.0) / 100.0, src
 }
 
 type Classification struct {
@@ -505,21 +596,7 @@ func (d *HotfixDaemon) tickOnce() {
 			Tone:   "coral",
 		}
 	}
-	estInputV := 5.0
-	if ec.ActMV >= 4500 && !d.ctrl.ActiveInjected {
-		estInputV = float64(ec.ActMV) / 1000.0
-	} else if ec.PDO.Valid && ec.PDO.MaxMV >= 4500 {
-		estInputV = float64(ec.PDO.MaxMV) / 1000.0
-	} else if pm, ok := FindProfile(d.config.Profile); ok {
-		estInputV = pm.NominalV
-	}
-	if d.ctrl.ActiveInjected && d.ctrl.VindpmAutoMV > 0 {
-		if d.ctrl.VindpmAutoMV <= 4500 && estInputV > 5.0 {
-			estInputV = 5.0
-		} else if d.ctrl.VindpmAutoMV <= 7600 && estInputV > 9.0 {
-			estInputV = 9.0
-		}
-	}
+	estInputV, estInputVSrc := EstimateInputVoltage(ec, chg, d.config, d.ctrl)
 	estInputW := 0.0
 	if ec.GPD0 && chg.ACOK {
 		estInputW = math.Round(estInputV*float64(chg.ACL1MA)/100.0) / 10.0
@@ -527,20 +604,30 @@ func (d *HotfixDaemon) tickOnce() {
 
 	now := time.Now()
 	epoch := math.Round(float64(now.UnixMilli())/10.0) / 100.0
+	var capCopy *int
+	if d.ctrl.LearnedCapMA != nil {
+		v := *d.ctrl.LearnedCapMA
+		capCopy = &v
+	}
 	pt := HistoryPoint{
-		T:         epoch,
-		TS:        now.Format("15:04:05"),
-		NetW:      bat.NetW,
-		CurrentMA: bat.CurrentMA,
-		VoltageMV: bat.VoltageMV,
-		RemMAh:    bat.RemMAh,
-		Percent:   bat.Percent,
-		ACL1MA:    chg.ACL1MA,
-		ChgCurMA:  chg.ChgCurMA,
-		ACOK:      chg.ACOK,
-		GPD0:      ec.GPD0,
-		ICState:   chg.StateBits,
-		EstInputW: estInputW,
+		T:            epoch,
+		TS:           now.Format("15:04:05"),
+		NetW:         bat.NetW,
+		CurrentMA:    bat.CurrentMA,
+		VoltageMV:    bat.VoltageMV,
+		RemMAh:       bat.RemMAh,
+		Percent:      bat.Percent,
+		ACL1MA:       chg.ACL1MA,
+		ChgCurMA:     chg.ChgCurMA,
+		ACOK:         chg.ACOK,
+		GPD0:         ec.GPD0,
+		ICState:      chg.StateBits,
+		EstInputV:    estInputV,
+		EstInputW:    estInputW,
+		VindpmMV:     chg.VindpmMVApprox,
+		VindpmActive: chg.VindpmActive,
+		LearnedCapMA: capCopy,
+		Action:       act,
 	}
 	d.history = append(d.history, pt)
 	if len(d.history) > 240 {
@@ -576,21 +663,25 @@ func (d *HotfixDaemon) tickOnce() {
 		},
 		"config": d.config,
 		"controller": map[string]any{
-			"active_injected":   d.ctrl.ActiveInjected,
-			"pd_read_masked":    d.ctrl.PDReadMasked,
-			"hw_vindpm_enabled": d.ctrl.HWVindpmEnabled,
-			"applied_acl1_ma":   d.ctrl.AppliedACL1MA,
-			"learned_cap_ma":    d.ctrl.LearnedCapMA,
-			"vindpm_relaxed_mv": d.ctrl.VindpmRelaxedMV,
-			"vindpm_auto_mv":    d.ctrl.VindpmAutoMV,
-			"it8857_int_acks":   d.ctrl.IT8857IntAcks,
-			"fault_count_120s":  d.ctrl.FaultCountRecent(),
-			"fault_count_60s":   d.ctrl.FaultCountRecent(),
-			"tripped":           d.ctrl.Tripped,
-			"trip_reason":       d.ctrl.TripReason,
-			"cooldown_s":        d.ctrl.CooldownRemainingS(),
-			"est_input_v":       estInputV,
-			"est_input_w":       estInputW,
+			"active_injected":      d.ctrl.ActiveInjected,
+			"pd_read_masked":       d.ctrl.PDReadMasked,
+			"hw_vindpm_enabled":    d.ctrl.HWVindpmEnabled,
+			"applied_acl1_ma":      d.ctrl.AppliedACL1MA,
+			"learned_cap_ma":       d.ctrl.LearnedCapMA,
+			"vindpm_relaxed_mv":    d.ctrl.VindpmRelaxedMV,
+			"vindpm_auto_mv":       d.ctrl.VindpmAutoMV,
+			"vbus_floor_mv":        d.ctrl.VbusFloorMV,
+			"vindpm_hold_verified": d.ctrl.VindpmHoldVerified,
+			"last_valid_pdo":       d.ctrl.LastValidPDO,
+			"it8857_int_acks":      d.ctrl.IT8857IntAcks,
+			"fault_count_120s":     d.ctrl.FaultCountRecent(),
+			"fault_count_60s":      d.ctrl.FaultCountRecent(),
+			"tripped":              d.ctrl.Tripped,
+			"trip_reason":          d.ctrl.TripReason,
+			"cooldown_s":           d.ctrl.CooldownRemainingS(),
+			"est_input_v":          estInputV,
+			"est_input_v_source":   estInputVSrc,
+			"est_input_w":          estInputW,
 		},
 		"classification": cls,
 		"ec":             ecMap,
@@ -1060,7 +1151,11 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 	d.ctrl.LearnedCapMA = nil
 	d.ctrl.VindpmRelaxedMV = 0
 	d.ctrl.VindpmAutoMV = 0
+	d.ctrl.VbusFloorMV = 0
+	d.ctrl.VindpmHoldVerified = false
+	d.ctrl.LastValidPDO = ECPDO{}
 	d.ctrl.vindpmActStreak = 0
+	d.ctrl.lastVindpmHoldProbeAt = time.Time{}
 	d.ctrl.IT8857IntAcks = 0
 	d.ctrl.lastSessionWasPPS = false
 	d.ctrl.ResetFaults()

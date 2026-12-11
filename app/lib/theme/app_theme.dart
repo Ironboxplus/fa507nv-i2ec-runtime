@@ -3,85 +3,110 @@ import 'package:flutter/material.dart';
 class AppPalette {
   const AppPalette({
     required this.bg,
+    required this.chromeBg,
     required this.surface,
-    required this.surfaceElevated,
+    required this.surface2,
+    required this.surface3,
     required this.border,
-    required this.textPrimary,
-    required this.textSecondary,
-    required this.textMuted,
-    required this.emerald,
-    required this.cyan,
-    required this.amber,
-    required this.coral,
-    required this.slate,
+    required this.borderStrong,
+    required this.ink,
+    required this.ink2,
+    required this.inkMuted,
+    required this.charger,
+    required this.chip,
+    required this.battery,
+    required this.good,
+    required this.warn,
+    required this.critical,
   });
 
   final Color bg;
+  final Color chromeBg;
   final Color surface;
-  final Color surfaceElevated;
+  final Color surface2;
+  final Color surface3;
   final Color border;
-  final Color textPrimary;
-  final Color textSecondary;
-  final Color textMuted;
-  final Color emerald;
-  final Color cyan;
-  final Color amber;
-  final Color coral;
-  final Color slate;
+  final Color borderStrong;
+  final Color ink;
+  final Color ink2;
+  final Color inkMuted;
+
+  /// Fixed colorblind-safe identity triad (matching design/proto/styles.css)
+  final Color charger; // Warm orange: USB-C power / ACL1 / load curve
+  final Color chip; // Cobalt blue: ISL9238C / laptop system load / battery V
+  final Color battery; // Emerald teal: Battery net power / SOC
+
+  /// Semantic status colors (always paired with icon + text)
+  final Color good;
+  final Color warn;
+  final Color critical;
 
   static const dark = AppPalette(
-    bg: Color(0xFF0A0E14),
-    surface: Color(0xFF111722),
-    surfaceElevated: Color(0xFF182130),
-    border: Color(0xFF253247),
-    textPrimary: Color(0xFFE6EDF7),
-    textSecondary: Color(0xFFA9B7CB),
-    textMuted: Color(0xFF6E7F97),
-    emerald: Color(0xFF22C55E),
-    cyan: Color(0xFF38BDF8),
-    amber: Color(0xFFF59E0B),
-    coral: Color(0xFFFB7185),
-    slate: Color(0xFF64748B),
+    bg: Color(0xFF0F1216),
+    chromeBg: Color(0xFF0A0C10),
+    surface: Color(0xFF171B22),
+    surface2: Color(0xFF1D222B),
+    surface3: Color(0xFF252C38),
+    border: Color(0xFF2A3240),
+    borderStrong: Color(0xFF3D485C),
+    ink: Color(0xFFEEF2F8),
+    ink2: Color(0xFFA9B5C9),
+    inkMuted: Color(0xFF76849C),
+    charger: Color(0xFFF0803C),
+    chip: Color(0xFF479BFF),
+    battery: Color(0xFF14C5A2),
+    good: Color(0xFF22C55E),
+    warn: Color(0xFFF59E0B),
+    critical: Color(0xFFF43F5E),
   );
 
   static const light = AppPalette(
-    bg: Color(0xFFF3F5F9),
+    bg: Color(0xFFEEF2F6),
+    chromeBg: Color(0xFFE4E9F0),
     surface: Color(0xFFFFFFFF),
-    surfaceElevated: Color(0xFFF8FAFC),
-    border: Color(0xFFD9E1EC),
-    textPrimary: Color(0xFF0F172A),
-    textSecondary: Color(0xFF334155),
-    textMuted: Color(0xFF64748B),
-    emerald: Color(0xFF16A34A),
-    cyan: Color(0xFF0284C7),
-    amber: Color(0xFFD97706),
-    coral: Color(0xFFE11D48),
-    slate: Color(0xFF64748B),
+    surface2: Color(0xFFF6F8FB),
+    surface3: Color(0xFFEAF0F7),
+    border: Color(0xFFD7E0EC),
+    borderStrong: Color(0xFFBAC8DB),
+    ink: Color(0xFF111827),
+    ink2: Color(0xFF475569),
+    inkMuted: Color(0xFF64748B),
+    charger: Color(0xFFE8661D),
+    chip: Color(0xFF257DE0),
+    battery: Color(0xFF009E7E),
+    good: Color(0xFF159447),
+    warn: Color(0xFFCF7A08),
+    critical: Color(0xFFD92D3F),
   );
 
   Color forTone(String tone) {
     switch (tone) {
+      case 'good':
       case 'emerald':
       case 'ok':
-        return emerald;
+        return good;
+      case 'chip':
       case 'cyan':
-        return cyan;
-      case 'amber':
+      case 'info':
+        return chip;
       case 'warn':
-        return amber;
+      case 'amber':
+        return warn;
+      case 'critical':
       case 'coral':
       case 'error':
-        return coral;
+        return critical;
       default:
-        return slate;
+        return inkMuted;
     }
   }
 }
 
 class AppTheme {
   static const List<String> uiFontFallback = [
-    'Microsoft YaHei UI',
+    'Segoe UI Variable',
     'Segoe UI',
+    'Microsoft YaHei UI',
     'PingFang SC',
     'sans-serif',
   ];
@@ -90,6 +115,7 @@ class AppTheme {
     'Cascadia Mono',
     'JetBrains Mono',
     'Consolas',
+    'Microsoft YaHei UI',
     'monospace',
   ];
 
@@ -101,9 +127,10 @@ class AppTheme {
 
   static TextStyle mono(
     BuildContext context, {
-    double size = 13,
+    double size = 12.5,
     FontWeight weight = FontWeight.w500,
     Color? color,
+    double? height,
   }) {
     final p = paletteOf(context);
     return TextStyle(
@@ -111,21 +138,40 @@ class AppTheme {
       fontFamilyFallback: monoFontFallback,
       fontSize: size,
       fontWeight: weight,
-      color: color ?? p.textPrimary,
+      color: color ?? p.ink,
+      height: height,
       fontFeatures: const [FontFeature.tabularFigures()],
+    );
+  }
+
+  static TextStyle ui(
+    BuildContext context, {
+    double size = 13.5,
+    FontWeight weight = FontWeight.w400,
+    Color? color,
+    double? height,
+  }) {
+    final p = paletteOf(context);
+    return TextStyle(
+      fontFamily: 'Segoe UI',
+      fontFamilyFallback: uiFontFallback,
+      fontSize: size,
+      fontWeight: weight,
+      color: color ?? p.ink,
+      height: height,
     );
   }
 
   static ThemeData build(Brightness brightness) {
     final p = brightness == Brightness.dark ? AppPalette.dark : AppPalette.light;
     final scheme = ColorScheme.fromSeed(
-      seedColor: p.cyan,
+      seedColor: p.chip,
       brightness: brightness,
       surface: p.surface,
     ).copyWith(
-      primary: p.cyan,
-      secondary: p.emerald,
-      error: p.coral,
+      primary: p.chip,
+      secondary: p.battery,
+      error: p.critical,
       surface: p.surface,
       outline: p.border,
     );
@@ -147,57 +193,29 @@ class AppTheme {
           side: BorderSide(color: p.border, width: 1),
         ),
       ),
-      navigationRailTheme: NavigationRailThemeData(
-        backgroundColor: p.surface,
-        indicatorColor: p.cyan.withValues(alpha: 0.16),
-        selectedIconTheme: IconThemeData(color: p.cyan, size: 22),
-        unselectedIconTheme: IconThemeData(color: p.textMuted, size: 22),
-        selectedLabelTextStyle: TextStyle(
-          color: p.textPrimary,
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          fontFamilyFallback: uiFontFallback,
-        ),
-        unselectedLabelTextStyle: TextStyle(
-          color: p.textMuted,
-          fontSize: 12,
-          fontWeight: FontWeight.w500,
-          fontFamilyFallback: uiFontFallback,
-        ),
-      ),
       sliderTheme: SliderThemeData(
-        activeTrackColor: p.cyan,
-        inactiveTrackColor: p.border,
-        thumbColor: p.cyan,
-        overlayColor: p.cyan.withValues(alpha: 0.14),
+        activeTrackColor: p.chip,
+        inactiveTrackColor: p.borderStrong.withValues(alpha: 0.45),
+        thumbColor: p.chip,
+        overlayColor: p.chip.withValues(alpha: 0.16),
         trackHeight: 4,
       ),
-      switchTheme: SwitchThemeData(
-        thumbColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return Colors.white;
-          return p.textMuted;
-        }),
-        trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return p.emerald;
-          return p.surfaceElevated;
-        }),
-        trackOutlineColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return p.emerald;
-          return p.border;
-        }),
-      ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: p.surfaceElevated,
-        contentTextStyle: TextStyle(
-          color: p.textPrimary,
-          fontSize: 13,
-          fontFamilyFallback: uiFontFallback,
-        ),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: p.surface3,
+        contentTextStyle: TextStyle(color: p.ink, fontSize: 13),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: p.border),
+          side: BorderSide(color: p.borderStrong),
         ),
-        behavior: SnackBarBehavior.floating,
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: p.surface3,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.borderStrong),
+        ),
+        textStyle: TextStyle(color: p.ink, fontSize: 12),
       ),
     );
   }

@@ -561,14 +561,79 @@ func TestVindpmAutoStepdownAndIT8857IntAck(t *testing.T) {
 		t.Fatalf("IT8857 int ack failed: acks=%d wc=0x%02x 160a=0x%02x", ctrl.IT8857IntAcks, bus.IT8857[IT8857RegVendorWCInt], bus.Mem[0x160A])
 	}
 
-	// 2. Simulate VBUS falling from 11V -> 5V so ISL9238C 0x3A bit13 (VINDPM_ACT) turns on:
-	// 2 ticks -> 7500 mV, 2 ticks -> 5460 mV, 2 ticks -> 4440 mV!
+	// 2. Simulate VBUS falling from 11V -> 5V so ISL9238C 0x3A bit13 (VINDPM_ACT) turns on
+	// even at 512 mA light-load probe: 2 ticks -> 7500 mV, 2 ticks -> 5460 mV, 2 ticks -> 4440 mV!
 	bus.ISL[ISLRegInfo1] = 0xE026
 	for _, wantMV := range []int{7500, 5460, 4440} {
 		_, _ = ctrl.Step() // streak 1
-		_, _ = ctrl.Step() // streak 2 -> step down
+		_, _ = ctrl.Step() // streak 2 -> 512 mA probe confirms VBUS_open < VINDPM -> step down
 		if ctrl.VindpmAutoMV != wantMV || bus.ISL[ISLRegVINDPM] != EncodeVindpmMV(wantMV) {
 			t.Fatalf("expected VINDPM auto stepdown to %dmV, got auto=%dmV reg=0x%04x", wantMV, ctrl.VindpmAutoMV, bus.ISL[ISLRegVINDPM])
 		}
+	}
+}
+
+func TestVindpmLightLoadProbeHoldsPeakVoltageAndCustomInputVoltageEstimate(t *testing.T) {
+	now := time.Unix(1700003000, 0)
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 0
+	bus.SourceV = 10.9
+	bus.VbusDroopOhm = 0.9 // 2.048A -> 9.06V (< 9.22V -> bit13=1); 0.512A -> 10.44V (> 9.22V -> bit13=0)
+	bus.DynamicVindpm = true
+	bus.IT8857[0xB1] = 0x03
+
+	ctrl := NewHotfixController(bus, 2048, 9200)
+	ctrl.SleepFn = func(time.Duration) {}
+	ctrl.NowFn = func() time.Time { return now }
+
+	res, err := ctrl.Step()
+	if err != nil || res.Action != "injected_and_ramped" {
+		t.Fatalf("initial inject failed: err=%v act=%s", err, res.Action)
+	}
+	wantReg := EncodeVindpmMV(9200)
+
+	// 1. Under load at 2048 mA, VBUS droops to 9.06 V <= 9.22 V so bit13=1,
+	// but 512 mA light-load probe sees VBUS_open = 10.44 V > 9.22 V (bit13=0).
+	// Controller MUST preserve 9200 mV (NO false stepdown to 7500/5460) and mark hold verified!
+	_, _ = ctrl.Step()
+	_, _ = ctrl.Step()
+	if ctrl.VindpmAutoMV != 0 || bus.ISL[ISLRegVINDPM] != wantReg || !ctrl.VindpmHoldVerified {
+		t.Fatalf("healthy load VINDPM falsely stepped down: auto=%d reg=0x%04x hold=%v", ctrl.VindpmAutoMV, bus.ISL[ISLRegVINDPM], ctrl.VindpmHoldVerified)
+	}
+	if int(bus.ISL[ISLRegACL1]&0x1FFC) != 2048 {
+		t.Fatalf("ACL1 not restored after 512mA probe: got %d mA", bus.ISL[ISLRegACL1]&0x1FFC)
+	}
+
+	// Verify EstimateInputVoltage on custom profile when EC PDO buffer is stale/invalid:
+	// while actively clamping at 9216 mV -> vindpm_clamped (~9.22V), NOT 5.0V!
+	ec, _ := ReadECState(bus)
+	ec.PDO = ECPDO{Valid: false, RawHex: "0xfe000020"}
+	ctrl.LastValidPDO = ECPDO{}
+	chg := ctrl.ReadChargerStatus(true)
+	cfg := HotfixConfig{Enabled: true, Profile: "custom", TargetMA: 2048, VindpmMV: 9200}
+	estV, src := EstimateInputVoltage(ec, chg, cfg, ctrl)
+	if estV < 9.0 || src != "vindpm_clamped" {
+		t.Fatalf("expected vindpm_clamped >=9V on custom PPS, got %.2fV (%s)", estV, src)
+	}
+	// When not actively clamping on custom PPS -> pps_inferred (~11V), NOT 5.0V!
+	chg.VindpmActive = false
+	estV2, src2 := EstimateInputVoltage(ec, chg, cfg, ctrl)
+	if estV2 < 10.5 || src2 != "pps_inferred" {
+		t.Fatalf("expected pps_inferred ~11V on custom PPS, got %.2fV (%s)", estV2, src2)
+	}
+
+	// 2. Now simulate true adapter 5V fallback after probe cooldown elapses:
+	// even at 512 mA, VBUS = 4.54 V < 9.22 V -> MUST step down 9200 -> 7500 -> 5460 -> 4440 mV!
+	now = now.Add(30 * time.Second)
+	bus.SourceV = 5.0
+	for _, wantMV := range []int{7500, 5460, 4440} {
+		_, _ = ctrl.Step()
+		_, _ = ctrl.Step()
+		if ctrl.VindpmAutoMV != wantMV || bus.ISL[ISLRegVINDPM] != EncodeVindpmMV(wantMV) {
+			t.Fatalf("true 5V fallback failed to step down to %dmV: auto=%d reg=0x%04x", wantMV, ctrl.VindpmAutoMV, bus.ISL[ISLRegVINDPM])
+		}
+	}
+	if ctrl.VindpmHoldVerified {
+		t.Fatalf("VindpmHoldVerified should clear after true auto stepdown")
 	}
 }

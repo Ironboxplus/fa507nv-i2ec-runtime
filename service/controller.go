@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.1.1"
+	ServiceVersion = "2.1.2"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -54,14 +54,16 @@ const (
 	SoftStartMV    = 5000
 	SoftStartMA    = 1500
 
-	DefaultCapForgetAfter  = 30 * time.Second
-	DefaultFaultWindow     = 120 * time.Second
-	DefaultFaultTripCount  = 3
-	DefaultHardFaultMax    = 6
-	DefaultFaultCooldown   = 3 * time.Second
-	DefaultOCPHiccupMaxGap = 15 * time.Second
-	FaultFloorMA           = 768
-	PPSRelaxedVindpmMV     = 7500
+	DefaultCapForgetAfter      = 30 * time.Second
+	DefaultFaultWindow         = 120 * time.Second
+	DefaultFaultTripCount      = 3
+	DefaultHardFaultMax        = 6
+	DefaultFaultCooldown       = 3 * time.Second
+	DefaultOCPHiccupMaxGap     = 15 * time.Second
+	DefaultVindpmProbeDelay    = 120 * time.Millisecond
+	DefaultVindpmProbeCooldown = 25 * time.Second
+	FaultFloorMA               = 768
+	PPSRelaxedVindpmMV         = 7500
 
 	ECPDOBufAddr uint16 = 0x0A90
 )
@@ -98,7 +100,7 @@ var ProfileList = []ProfileMeta{
 	{ID: "5v-3a", Title: "5V 3A 满载", Subtitle: "优质 QC / 5V 3A 头 · 已实机验证", NominalV: 5.0, TargetMA: 2800, VindpmMV: 4440, EstW: 14.0},
 	{ID: "9v", Title: "9V 诱骗", Subtitle: "外置 QC 9V 诱骗线 / 低功率 9V", NominalV: 9.0, TargetMA: 2000, VindpmMV: 8190, EstW: 18.0},
 	{ID: "12v", Title: "12V 诱骗", Subtitle: "外置 QC 12V 诱骗线 / 12V 输入", NominalV: 12.0, TargetMA: 2000, VindpmMV: 10920, EstW: 24.0},
-	{ID: "pps-20w", Title: "PPS 20W 稳态", Subtitle: "20W / 限功率 4.5A PPS 头 · 零过流稳充", NominalV: 11.0, TargetMA: 1792, VindpmMV: 7500, EstW: 19.7},
+	{ID: "pps-20w", Title: "PPS 20W 稳态", Subtitle: "20W / 限功率 4.5A PPS 头 · 稳压满载 ~22W", NominalV: 11.0, TargetMA: 2048, VindpmMV: 9200, EstW: 22.5},
 	{ID: "pps-11v", Title: "PPS 11V 高功", Subtitle: "33W+ 实标 PPS 头 · 开硬件 VINDPM", NominalV: 11.0, TargetMA: 3800, VindpmMV: 8500, EstW: 41.8},
 }
 
@@ -502,30 +504,36 @@ type HotfixController struct {
 	CapForgetAfter  time.Duration
 	OCPHiccupMaxGap time.Duration
 	FaultWindow     time.Duration
-	FaultTripCount  int
-	HardFaultMax    int
-	FaultCooldown   time.Duration
-	SleepFn         func(time.Duration)
-	NowFn           func() time.Time
-	AbortFn         func() bool
-	ActiveInjected  bool
-	PDReadMasked    bool
-	HWVindpmEnabled bool
-	AppliedACL1MA   int
-	LearnedCapMA    *int
-	VindpmRelaxedMV int
-	VindpmAutoMV    int
-	IT8857IntAcks   int
-	Tripped         bool
-	TripReason      string
-	TripFaultCount  int
-	History         []string
+	FaultTripCount      int
+	HardFaultMax        int
+	FaultCooldown       time.Duration
+	VindpmProbeDelay    time.Duration
+	VindpmProbeCooldown time.Duration
+	SleepFn             func(time.Duration)
+	NowFn               func() time.Time
+	AbortFn             func() bool
+	ActiveInjected      bool
+	PDReadMasked        bool
+	HWVindpmEnabled     bool
+	AppliedACL1MA       int
+	LearnedCapMA        *int
+	VindpmRelaxedMV     int
+	VindpmAutoMV        int
+	VbusFloorMV         int
+	VindpmHoldVerified  bool
+	LastValidPDO        ECPDO
+	IT8857IntAcks       int
+	Tripped             bool
+	TripReason          string
+	TripFaultCount      int
+	History             []string
 
-	trippedFromInjected bool
-	lastSessionWasPPS   bool
-	lastVindpmMV        int
-	vindpmActStreak     int
-	it8857NackCount     int
+	trippedFromInjected   bool
+	lastSessionWasPPS     bool
+	lastVindpmMV          int
+	vindpmActStreak       int
+	lastVindpmHoldProbeAt time.Time
+	it8857NackCount       int
 	unpluggedSince      time.Time
 	hasUnplugged        bool
 	pendingDropAt       time.Time
@@ -548,11 +556,13 @@ func NewHotfixController(bus ECBus, targetMA, vindpmMV int) *HotfixController {
 		CapForgetAfter:  DefaultCapForgetAfter,
 		OCPHiccupMaxGap: DefaultOCPHiccupMaxGap,
 		FaultWindow:     DefaultFaultWindow,
-		FaultTripCount:  DefaultFaultTripCount,
-		HardFaultMax:    DefaultHardFaultMax,
-		FaultCooldown:   DefaultFaultCooldown,
-		SleepFn:         time.Sleep,
-		NowFn:           time.Now,
+		FaultTripCount:      DefaultFaultTripCount,
+		HardFaultMax:        DefaultHardFaultMax,
+		FaultCooldown:       DefaultFaultCooldown,
+		VindpmProbeDelay:    DefaultVindpmProbeDelay,
+		VindpmProbeCooldown: DefaultVindpmProbeCooldown,
+		SleepFn:             time.Sleep,
+		NowFn:               time.Now,
 	}
 }
 
@@ -607,6 +617,20 @@ func (c *HotfixController) faultCooldown() time.Duration {
 		return c.FaultCooldown
 	}
 	return DefaultFaultCooldown
+}
+
+func (c *HotfixController) vindpmProbeDelay() time.Duration {
+	if c.VindpmProbeDelay > 0 {
+		return c.VindpmProbeDelay
+	}
+	return DefaultVindpmProbeDelay
+}
+
+func (c *HotfixController) vindpmProbeCooldown() time.Duration {
+	if c.VindpmProbeCooldown > 0 {
+		return c.VindpmProbeCooldown
+	}
+	return DefaultVindpmProbeCooldown
 }
 
 // computeBrownoutCap computes a conservative multiplicative backoff (75% of
@@ -979,6 +1003,9 @@ func (c *HotfixController) Revert(reason string) {
 	c.it8857NackCount = 0
 	c.vindpmActStreak = 0
 	c.VindpmAutoMV = 0
+	c.VbusFloorMV = 0
+	c.VindpmHoldVerified = false
+	c.lastVindpmHoldProbeAt = time.Time{}
 	if c.ActiveInjected {
 		_ = c.Bus.Write8(0x05BF, 0)
 		_ = c.Bus.Write8(0x05C0, 0)
@@ -1010,7 +1037,9 @@ func (c *HotfixController) ClearLearnedCap() {
 	}
 	c.VindpmRelaxedMV = 0
 	c.VindpmAutoMV = 0
+	c.VindpmHoldVerified = false
 	c.vindpmActStreak = 0
+	c.lastVindpmHoldProbeAt = time.Time{}
 	if c.Tripped || len(c.faultTimes) > 0 {
 		c.History = append(c.History, "clear_fault_breaker")
 	}
@@ -1164,7 +1193,9 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 	c.VindpmMV = vindpmMV
 	c.VindpmRelaxedMV = 0
 	c.VindpmAutoMV = 0
+	c.VindpmHoldVerified = false
 	c.vindpmActStreak = 0
+	c.lastVindpmHoldProbeAt = time.Time{}
 	if !c.ActiveInjected && c.AppliedACL1MA == 0 {
 		c.History = append(c.History, fmt.Sprintf("config_updated:%dmA:%dmV", targetMA, vindpmMV))
 		return false, 0, true, nil
@@ -1213,6 +1244,8 @@ func (c *HotfixController) Step() (StepResult, error) {
 			c.hasUnplugged = false
 			c.LearnedCapMA = nil
 			c.VindpmRelaxedMV = 0
+			c.VbusFloorMV = 0
+			c.LastValidPDO = ECPDO{}
 			c.lastSessionWasPPS = false
 			c.ResetFaults()
 		} else if !st.PDINActive || !st.PortBSinkConnected() {
@@ -1223,6 +1256,8 @@ func (c *HotfixController) Step() (StepResult, error) {
 			} else if now.Sub(c.unpluggedSince) >= c.capForgetAfter() {
 				c.LearnedCapMA = nil
 				c.VindpmRelaxedMV = 0
+				c.VbusFloorMV = 0
+				c.LastValidPDO = ECPDO{}
 				c.lastSessionWasPPS = false
 				c.ResetFaults()
 			}
@@ -1230,6 +1265,9 @@ func (c *HotfixController) Step() (StepResult, error) {
 		return StepResult{Action: "idle_unsafe_or_barrel", EC: st}, nil
 	}
 	c.hasUnplugged = false
+	if st.PDO.Valid && st.PDO.MaxMV >= 4500 {
+		c.LastValidPDO = st.PDO
+	}
 
 	// Confirm an all-time OCP/OPP hiccup if USB-C returned within 15 s of dropping.
 	if c.hasPendingDrop {
@@ -1255,10 +1293,12 @@ func (c *HotfixController) Step() (StepResult, error) {
 			c.AppliedACL1MA = 0
 			c.History = append(c.History, fmt.Sprintf("passthrough_cleanup:%dW", st.ActW))
 		}
-		if c.Tripped || c.LearnedCapMA != nil || c.VindpmRelaxedMV != 0 || c.lastSessionWasPPS {
+		if c.Tripped || c.LearnedCapMA != nil || c.VindpmRelaxedMV != 0 || c.lastSessionWasPPS || c.VbusFloorMV != 0 || c.LastValidPDO.Valid {
 			c.ResetFaults()
 			c.LearnedCapMA = nil
 			c.VindpmRelaxedMV = 0
+			c.VbusFloorMV = 0
+			c.LastValidPDO = ECPDO{}
 			c.lastSessionWasPPS = false
 		}
 		return StepResult{Action: "passthrough_high_power_pd", EC: st}, nil
@@ -1484,28 +1524,76 @@ func (c *HotfixController) Step() (StepResult, error) {
 			c.enableHWVindpm()
 		}
 		// Auto-stepdown VINDPM when ISL9238C 0x3A bit 13 (VINDPM_ACT) stays 1:
-		// prevents choking input to 0 W if VBUS drops from 11V -> 9V or 5V mid-session.
+		// First run a brief 512 mA light-load probe so healthy high-voltage VINDPM
+		// peak-holding under load (e.g. 9.2 V on 20W PPS) is NOT mistaken for a true
+		// 11V -> 5V adapter voltage drop!
 		if c.HWVindpmEnabled && chg.VindpmActive && chg.VindpmMVApprox > 4500 {
-			c.vindpmActStreak++
-			if c.vindpmActStreak >= 2 {
-				var nextMV int
-				switch {
-				case chg.VindpmMVApprox > 7600:
-					nextMV = 7500
-				case chg.VindpmMVApprox > 5500:
-					nextMV = 5460
-				default:
-					nextMV = 4440
+			now := c.now()
+			inProbeCooldown := !c.lastVindpmHoldProbeAt.IsZero() && now.Sub(c.lastVindpmHoldProbeAt) < c.vindpmProbeCooldown()
+			if !inProbeCooldown {
+				c.vindpmActStreak++
+				if c.vindpmActStreak >= 2 {
+					openVbusStillLow := true
+					if c.AppliedACL1MA > 512 {
+						origACL1 := uint16(EncodeACL1MA(c.AppliedACL1MA))
+						if _, okDrop, errDrop := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, 0x0200); errDrop == nil && okDrop {
+							c.sleep(c.vindpmProbeDelay())
+							probeInfo1, _, okP, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegInfo1)
+							if !c.aborted() {
+								_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, origACL1)
+							}
+							if okP && (probeInfo1&ISLInfo1VindpmActBit) == 0 {
+								openVbusStillLow = false
+							}
+						}
+					}
+					if !openVbusStillLow {
+						// Confirmed: VBUS_open >= VINDPM! HW VINDPM is intentionally
+						// holding peak voltage under load — keep 0x4B unchanged.
+						if chg.VindpmMVApprox > c.VbusFloorMV {
+							c.VbusFloorMV = chg.VindpmMVApprox
+						}
+						if !c.VindpmHoldVerified {
+							c.History = append(c.History, fmt.Sprintf("vindpm_hold_verified:vbus_ge_%dmV(probe_512mA_ok)", chg.VindpmMVApprox))
+						}
+						c.VindpmHoldVerified = true
+						c.lastVindpmHoldProbeAt = now
+						c.vindpmActStreak = 0
+					} else {
+						var nextMV int
+						switch {
+						case chg.VindpmMVApprox > 9600:
+							nextMV = 9200
+						case chg.VindpmMVApprox > 7600:
+							nextMV = 7500
+						case chg.VindpmMVApprox > 5500:
+							nextMV = 5460
+						default:
+							nextMV = 4440
+						}
+						if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(nextMV)); errW == nil && okW {
+							c.lastVindpmMV = nextMV
+							c.VindpmAutoMV = nextMV
+							c.VindpmHoldVerified = false
+							c.lastVindpmHoldProbeAt = time.Time{}
+							if c.VbusFloorMV > nextMV {
+								c.VbusFloorMV = 0
+							}
+							c.History = append(c.History, fmt.Sprintf("vindpm_auto_stepdown:%dmV->%dmV(probe_512mA_bit13)", chg.VindpmMVApprox, nextMV))
+						}
+						c.vindpmActStreak = 0
+					}
 				}
-				if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(nextMV)); errW == nil && okW {
-					c.lastVindpmMV = nextMV
-					c.VindpmAutoMV = nextMV
-					c.History = append(c.History, fmt.Sprintf("vindpm_auto_stepdown:%dmV->%dmV(bit13_active)", chg.VindpmMVApprox, nextMV))
-				}
-				c.vindpmActStreak = 0
 			}
 		} else {
 			c.vindpmActStreak = 0
+			if c.HWVindpmEnabled && !chg.VindpmActive {
+				c.VindpmHoldVerified = false
+				c.lastVindpmHoldProbeAt = time.Time{}
+				if chg.VindpmMVApprox > c.VbusFloorMV {
+					c.VbusFloorMV = chg.VindpmMVApprox
+				}
+			}
 		}
 		return StepResult{Action: "holding", EC: st, Charger: &chg}, nil
 	}

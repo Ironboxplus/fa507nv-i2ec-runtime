@@ -10,9 +10,11 @@ type MockECBus struct {
 	ISL         map[uint8]uint16
 	IT8857      map[uint8]uint8
 	Scenario    string
-	BaseLoadW   float64
-	SourceV     float64
-	BrownoutMA  int
+	BaseLoadW     float64
+	SourceV       float64
+	VbusDroopOhm  float64
+	DynamicVindpm bool
+	BrownoutMA    int
 	ACOKDelay   time.Duration
 	remMAh      float64
 	smoothMA    float64
@@ -254,6 +256,18 @@ func (m *MockECBus) SMBus4ReadWord(addr8, reg uint8) (uint16, uint8, bool, error
 	}
 	if reg == ISLRegInfo2 {
 		m.TickPhysics(0)
+	}
+	if reg == ISLRegInfo1 && m.DynamicVindpm && (m.ISL[ISLRegControl0]&ISLC0DisableVregBit) == 0 {
+		aclA := float64(m.ISL[ISLRegACL1]&0x1FFC) / 1000.0
+		vbusMV := (m.SourceV - aclA*m.VbusDroopOhm) * 1000.0
+		vindpmMV := float64((m.ISL[ISLRegVINDPM]>>8)&0x3F) * 341.33
+		info1 := m.ISL[ISLRegInfo1]
+		if vbusMV <= vindpmMV {
+			info1 |= ISLInfo1VindpmActBit
+		} else {
+			info1 &^= ISLInfo1VindpmActBit
+		}
+		return info1, 0x02, true, nil
 	}
 	return m.ISL[reg], 0x02, true, nil
 }
