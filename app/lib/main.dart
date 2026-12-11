@@ -33,21 +33,26 @@ class _Fa507nvPowerAppState extends State<Fa507nvPowerApp> {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'FA507NV Power Console',
-      debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: AppTheme.build(Brightness.light),
-      darkTheme: AppTheme.build(Brightness.dark),
-      home: ConsoleShell(
-        enablePolling: widget.enablePolling,
-        initialPort: widget.initialPort,
-        isDark: _themeMode == ThemeMode.dark,
-        onToggleTheme: () {
-          setState(() {
-            _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
-          });
-        },
+    // Work around Flutter 3.50.x Windows AccessibilityBridge null-deref crash
+    // (flutter/flutter#175041, flutter_windows.dll+0x3d0e6) triggered when
+    // background UIA apps (IME/PowerToys/WeChat) probe a 2Hz-updating tree.
+    return ExcludeSemantics(
+      child: MaterialApp(
+        title: 'FA507NV Power Console',
+        debugShowCheckedModeBanner: false,
+        themeMode: _themeMode,
+        theme: AppTheme.build(Brightness.light),
+        darkTheme: AppTheme.build(Brightness.dark),
+        home: ConsoleShell(
+          enablePolling: widget.enablePolling,
+          initialPort: widget.initialPort,
+          isDark: _themeMode == ThemeMode.dark,
+          onToggleTheme: () {
+            setState(() {
+              _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+            });
+          },
+        ),
       ),
     );
   }

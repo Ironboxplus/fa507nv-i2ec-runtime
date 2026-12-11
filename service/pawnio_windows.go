@@ -456,6 +456,39 @@ func (b *IT5570LiveBus) SMBus4ReadByte(addr8, reg uint8) (uint8, uint8, bool, er
 	return val, st, ok, err
 }
 
+func (b *IT5570LiveBus) SMBus4WriteByte(addr8, reg, val uint8) (uint8, bool, error) {
+	var st uint8
+	var ok bool
+	err := b.withSMBus4Paused(func() error {
+		if err := b.smbus4WaitIdleLocked(); err != nil {
+			return err
+		}
+		if err := b.write8Locked(SMBus4HostA, 0xFE); err != nil {
+			return err
+		}
+		if err := b.write8Locked(SMBus4Trasla, addr8&0xFE); err != nil {
+			return err
+		}
+		if err := b.write8Locked(SMBus4HoCmd, reg); err != nil {
+			return err
+		}
+		if err := b.write8Locked(SMBus4D0Reg, val); err != nil {
+			return err
+		}
+		if err := b.write8Locked(SMBus4HoCtl, 0x48); err != nil {
+			return err
+		}
+		var err error
+		st, err = b.smbus4WaitDoneLocked()
+		if err != nil {
+			return err
+		}
+		ok = (st & 0x7C) == 0
+		return nil
+	})
+	return st, ok, err
+}
+
 // OSPowerStatus reads Windows GetSystemPowerStatus cleanly even inside Session 0 SYSTEM services.
 type OSPowerStatus struct {
 	Available bool

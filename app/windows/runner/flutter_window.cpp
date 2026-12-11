@@ -51,6 +51,12 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Prevent external Windows UIA probes from activating the buggy Flutter 3.50
+  // AccessibilityBridge on high-frequency telemetry rebuilds (flutter#175041).
+  if (message == WM_GETOBJECT) {
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

@@ -539,3 +539,36 @@ func TestBrownoutDebounceGraceAndNonPPSVindpmAndCrashRecovery(t *testing.T) {
 		t.Fatalf("12V non-PPS VINDPM falsely relaxed: relaxed=%d reg=0x%04x", ctrl12.VindpmRelaxedMV, bus12.ISL[ISLRegVINDPM])
 	}
 }
+
+func TestVindpmAutoStepdownAndIT8857IntAck(t *testing.T) {
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 0
+	bus.IT8857[0xB1] = 0x03
+	ctrl := NewHotfixController(bus, 1792, 9500)
+	ctrl.SleepFn = func(time.Duration) {}
+
+	res, err := ctrl.Step()
+	if err != nil || res.Action != "injected_and_ramped" {
+		t.Fatalf("initial inject failed: err=%v act=%s", err, res.Action)
+	}
+
+	// 1. IT8857 asserts PD_INT# low (0x160A bit1=0) with 0xBD bit0=1 during PDReadMasked:
+	// controller must ACK 0xBC=0xFD so PD_INT# returns high and keep-alives are unblocked!
+	bus.Mem[0x160A] &^= 0x02
+	bus.IT8857[IT8857RegVendorInt] = 0x01
+	_, _ = ctrl.Step()
+	if ctrl.IT8857IntAcks != 1 || bus.IT8857[IT8857RegVendorWCInt] != IT8857WCClearVDM || (bus.Mem[0x160A]&0x02) == 0 {
+		t.Fatalf("IT8857 int ack failed: acks=%d wc=0x%02x 160a=0x%02x", ctrl.IT8857IntAcks, bus.IT8857[IT8857RegVendorWCInt], bus.Mem[0x160A])
+	}
+
+	// 2. Simulate VBUS falling from 11V -> 5V so ISL9238C 0x3A bit13 (VINDPM_ACT) turns on:
+	// 2 ticks -> 7500 mV, 2 ticks -> 5460 mV, 2 ticks -> 4440 mV!
+	bus.ISL[ISLRegInfo1] = 0xE026
+	for _, wantMV := range []int{7500, 5460, 4440} {
+		_, _ = ctrl.Step() // streak 1
+		_, _ = ctrl.Step() // streak 2 -> step down
+		if ctrl.VindpmAutoMV != wantMV || bus.ISL[ISLRegVINDPM] != EncodeVindpmMV(wantMV) {
+			t.Fatalf("expected VINDPM auto stepdown to %dmV, got auto=%dmV reg=0x%04x", wantMV, ctrl.VindpmAutoMV, bus.ISL[ISLRegVINDPM])
+		}
+	}
+}

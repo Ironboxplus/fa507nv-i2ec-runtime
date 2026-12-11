@@ -410,7 +410,7 @@ class PowerStatusSnapshot {
             .toList();
     final rawEvents = (j['events'] as List?) ?? const [];
     return PowerStatusSnapshot(
-      version: (j['version'] ?? '2.1.0').toString(),
+      version: (j['version'] ?? '2.1.1').toString(),
       mode: (j['mode'] ?? 'live').toString(),
       runtimeKind: (j['runtime_kind'] ?? 'console').toString(),
       mockScenario: j['mock_scenario']?.toString(),
@@ -452,7 +452,7 @@ class PowerStatusSnapshot {
 
   /// Replay sample grounded in actual FA507NV.318 live QC 2800mA capture (`hotfix-qc-2800.json`).
   static PowerStatusSnapshot sampleCapturedQc() => PowerStatusSnapshot(
-        version: '2.1.0',
+        version: '2.1.1',
         mode: 'replay',
         runtimeKind: 'offline_preview',
         mockScenario: 'captured_qc_2800ma',

@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.1.0"
+	ServiceVersion = "2.1.1"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -26,6 +26,11 @@ const (
 	ISL9238Addr8 uint8 = 0x12
 	IT8857Addr8  uint8 = 0x98
 
+	IT8857RegVendorWCInt uint8 = 0xBC // Write-Clear interrupt register (Linux ucsi_itepd / ec-code-318 @ 0x1bc84)
+	IT8857RegVendorInt   uint8 = 0xBD // Vendor interrupt status (bit 0 = VDM/PD event, bit 1 = UCSI event)
+	IT8857AlertVDMBit    uint8 = 0x01
+	IT8857WCClearVDM     uint8 = 0xFD // Exact EC value: clears vendor PD bit while preserving UCSI bit 1
+
 	ISLRegChgCur    uint8 = 0x14
 	ISLRegMaxVsys   uint8 = 0x15
 	ISLRegControl0  uint8 = 0x39
@@ -38,10 +43,11 @@ const (
 	ISLRegMfrID     uint8 = 0xFE
 	ISLRegDevID     uint8 = 0xFF
 
-	ISLMfrIDExpected    uint16 = 0x0049
-	ISLDevIDExpected    uint16 = 0x000C
-	ISLInfo2ACOKBit     uint16 = 1 << 14
-	ISLC0DisableVregBit uint16 = 1 << 2 // Control0 (0x39) bit 2: 0=enable HW VINDPM, 1=disable
+	ISLMfrIDExpected     uint16 = 0x0049
+	ISLDevIDExpected     uint16 = 0x000C
+	ISLInfo1VindpmActBit uint16 = 1 << 13 // Information1 (0x3A) bit 13: 1=HW VINDPM loop actively clamping VBUS
+	ISLInfo2ACOKBit      uint16 = 1 << 14
+	ISLC0DisableVregBit  uint16 = 1 << 2 // Control0 (0x39) bit 2: 0=enable HW VINDPM, 1=disable
 
 	HardMaxMA      = 4500
 	SoftStartWatts = 15
@@ -111,6 +117,7 @@ type ECBus interface {
 	SMBus4ReadWord(addr8, reg uint8) (uint16, uint8, bool, error)
 	SMBus4WriteWord(addr8, reg uint8, val uint16) (uint8, bool, error)
 	SMBus4ReadByte(addr8, reg uint8) (uint8, uint8, bool, error)
+	SMBus4WriteByte(addr8, reg, val uint8) (uint8, bool, error)
 	Close() error
 }
 
@@ -459,6 +466,7 @@ type ChargerStatus struct {
 	ACProchotMA   *int   `json:"acprochot_ma"`
 	Vindpm         string `json:"vindpm"`
 	VindpmMVApprox int    `json:"vindpm_mv_approx"`
+	VindpmActive   bool   `json:"vindpm_active"`
 	Control0       string `json:"control0"`
 	HWVindpmActive bool   `json:"hw_vindpm_active"`
 }
@@ -506,6 +514,8 @@ type HotfixController struct {
 	AppliedACL1MA   int
 	LearnedCapMA    *int
 	VindpmRelaxedMV int
+	VindpmAutoMV    int
+	IT8857IntAcks   int
 	Tripped         bool
 	TripReason      string
 	TripFaultCount  int
@@ -514,6 +524,7 @@ type HotfixController struct {
 	trippedFromInjected bool
 	lastSessionWasPPS   bool
 	lastVindpmMV        int
+	vindpmActStreak     int
 	it8857NackCount     int
 	unpluggedSince      time.Time
 	hasUnplugged        bool
@@ -789,6 +800,7 @@ func (c *HotfixController) ReadChargerStatus(extra bool) ChargerStatus {
 	}
 	if ok1 {
 		res.Info1 = fmt.Sprintf("0x%04x", info1)
+		res.VindpmActive = (info1 & ISLInfo1VindpmActBit) != 0
 	}
 	if ok2 {
 		res.Info2 = fmt.Sprintf("0x%04x", info2)
@@ -965,6 +977,8 @@ func (c *HotfixController) Revert(reason string) {
 	c.unmaskECPDRead()
 	c.restoreHWVindpm()
 	c.it8857NackCount = 0
+	c.vindpmActStreak = 0
+	c.VindpmAutoMV = 0
 	if c.ActiveInjected {
 		_ = c.Bus.Write8(0x05BF, 0)
 		_ = c.Bus.Write8(0x05C0, 0)
@@ -995,6 +1009,8 @@ func (c *HotfixController) ClearLearnedCap() {
 		c.LearnedCapMA = nil
 	}
 	c.VindpmRelaxedMV = 0
+	c.VindpmAutoMV = 0
+	c.vindpmActStreak = 0
 	if c.Tripped || len(c.faultTimes) > 0 {
 		c.History = append(c.History, "clear_fault_breaker")
 	}
@@ -1147,6 +1163,8 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 	c.TargetMA = targetMA
 	c.VindpmMV = vindpmMV
 	c.VindpmRelaxedMV = 0
+	c.VindpmAutoMV = 0
+	c.vindpmActStreak = 0
 	if !c.ActiveInjected && c.AppliedACL1MA == 0 {
 		c.History = append(c.History, fmt.Sprintf("config_updated:%dmA:%dmV", targetMA, vindpmMV))
 		return false, 0, true, nil
@@ -1402,6 +1420,19 @@ func (c *HotfixController) Step() (StepResult, error) {
 	// Steady-state supervision
 	if c.ActiveInjected || c.AppliedACL1MA > 0 {
 		if c.PDReadMasked {
+			// Acknowledge IT8857 vendor PD interrupt (0xBD bit 0 -> 0xBC=0xFD, matching
+			// stock EC 0x1bc7a..0x1bc84) while 0x0308 bit 3 is masked so PD_INT# does
+			// not stall IT8857's 9.5 s tPPSRequest keep-alives (preventing 15 s tPPSTimeout).
+			if !st.PDIntHigh {
+				if bd, _, okBD, _ := c.Bus.SMBus4ReadByte(IT8857Addr8, IT8857RegVendorInt); okBD && (bd&IT8857AlertVDMBit) != 0 {
+					if _, okW, _ := c.Bus.SMBus4WriteByte(IT8857Addr8, IT8857RegVendorWCInt, IT8857WCClearVDM); okW {
+						c.IT8857IntAcks++
+						if c.IT8857IntAcks == 1 {
+							c.History = append(c.History, fmt.Sprintf("it8857_int_ack:bd=0x%02x->bc=0x%02x", bd, IT8857WCClearVDM))
+						}
+					}
+				}
+			}
 			b1, _, okB1, _ := c.Bus.SMBus4ReadByte(IT8857Addr8, 0xB1)
 			if !okB1 {
 				c.it8857NackCount++
@@ -1452,6 +1483,30 @@ func (c *HotfixController) Step() (StepResult, error) {
 			_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(vRe))
 			c.enableHWVindpm()
 		}
+		// Auto-stepdown VINDPM when ISL9238C 0x3A bit 13 (VINDPM_ACT) stays 1:
+		// prevents choking input to 0 W if VBUS drops from 11V -> 9V or 5V mid-session.
+		if c.HWVindpmEnabled && chg.VindpmActive && chg.VindpmMVApprox > 4500 {
+			c.vindpmActStreak++
+			if c.vindpmActStreak >= 2 {
+				var nextMV int
+				switch {
+				case chg.VindpmMVApprox > 7600:
+					nextMV = 7500
+				case chg.VindpmMVApprox > 5500:
+					nextMV = 5460
+				default:
+					nextMV = 4440
+				}
+				if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, EncodeVindpmMV(nextMV)); errW == nil && okW {
+					c.lastVindpmMV = nextMV
+					c.VindpmAutoMV = nextMV
+					c.History = append(c.History, fmt.Sprintf("vindpm_auto_stepdown:%dmV->%dmV(bit13_active)", chg.VindpmMVApprox, nextMV))
+				}
+				c.vindpmActStreak = 0
+			}
+		} else {
+			c.vindpmActStreak = 0
+		}
 		return StepResult{Action: "holding", EC: st, Charger: &chg}, nil
 	}
 
@@ -1471,8 +1526,8 @@ func (c *HotfixController) ReadDiagnosticDump() map[string]any {
 			"hosta": fmt.Sprintf("0x%02x", st),
 		}
 	}
-	itRegs := make(map[string]map[string]any, 2)
-	for _, r := range []uint8{0xB0, 0xB1} {
+	itRegs := make(map[string]map[string]any, 3)
+	for _, r := range []uint8{0xB0, 0xB1, 0xBD} {
 		val, st, ok, _ := c.Bus.SMBus4ReadByte(IT8857Addr8, r)
 		var valStr any = nil
 		if ok {

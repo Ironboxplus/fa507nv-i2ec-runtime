@@ -513,6 +513,13 @@ func (d *HotfixDaemon) tickOnce() {
 	} else if pm, ok := FindProfile(d.config.Profile); ok {
 		estInputV = pm.NominalV
 	}
+	if d.ctrl.ActiveInjected && d.ctrl.VindpmAutoMV > 0 {
+		if d.ctrl.VindpmAutoMV <= 4500 && estInputV > 5.0 {
+			estInputV = 5.0
+		} else if d.ctrl.VindpmAutoMV <= 7600 && estInputV > 9.0 {
+			estInputV = 9.0
+		}
+	}
 	estInputW := 0.0
 	if ec.GPD0 && chg.ACOK {
 		estInputW = math.Round(estInputV*float64(chg.ACL1MA)/100.0) / 10.0
@@ -575,6 +582,8 @@ func (d *HotfixDaemon) tickOnce() {
 			"applied_acl1_ma":   d.ctrl.AppliedACL1MA,
 			"learned_cap_ma":    d.ctrl.LearnedCapMA,
 			"vindpm_relaxed_mv": d.ctrl.VindpmRelaxedMV,
+			"vindpm_auto_mv":    d.ctrl.VindpmAutoMV,
+			"it8857_int_acks":   d.ctrl.IT8857IntAcks,
 			"fault_count_120s":  d.ctrl.FaultCountRecent(),
 			"fault_count_60s":   d.ctrl.FaultCountRecent(),
 			"tripped":           d.ctrl.Tripped,
@@ -1050,6 +1059,9 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 	d.ctrl.AppliedACL1MA = 0
 	d.ctrl.LearnedCapMA = nil
 	d.ctrl.VindpmRelaxedMV = 0
+	d.ctrl.VindpmAutoMV = 0
+	d.ctrl.vindpmActStreak = 0
+	d.ctrl.IT8857IntAcks = 0
 	d.ctrl.lastSessionWasPPS = false
 	d.ctrl.ResetFaults()
 	mb.SetScenario(scenario)

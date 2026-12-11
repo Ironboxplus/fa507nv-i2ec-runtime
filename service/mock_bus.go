@@ -282,4 +282,16 @@ func (m *MockECBus) SMBus4ReadByte(addr8, reg uint8) (uint8, uint8, bool, error)
 	return m.IT8857[reg], 0x02, true, nil
 }
 
+func (m *MockECBus) SMBus4WriteByte(addr8, reg, val uint8) (uint8, bool, error) {
+	if addr8 != IT8857Addr8 {
+		return 0x04, false, nil
+	}
+	m.IT8857[reg] = val
+	if reg == IT8857RegVendorWCInt && (val&0x01) != 0 {
+		m.IT8857[IT8857RegVendorInt] &^= IT8857AlertVDMBit
+		m.Mem[0x160A] |= 0x02 // PD_INT# returns high
+	}
+	return 0x02, true, nil
+}
+
 func (m *MockECBus) Close() error { return nil }
