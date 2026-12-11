@@ -640,6 +640,7 @@ func TestVindpmLightLoadProbeHoldsPeakVoltageAndCustomInputVoltageEstimate(t *te
 
 	// After 10 seconds of continuous bit13=0 (past 8s hysteresis), EstimateInputVoltage
 	// smoothly releases back to pps_inferred (~11V), NOT 5.0V!
+	ctrl.LastValidPDO = ECPDO{}
 	now = now.Add(10 * time.Second)
 	estV2, src2 := EstimateInputVoltage(ec, chg, cfg, ctrl)
 	if estV2 < 10.5 || src2 != "pps_inferred" {

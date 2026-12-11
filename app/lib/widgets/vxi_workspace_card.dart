@@ -32,6 +32,7 @@ class VxIWorkspaceCard extends StatefulWidget {
 }
 
 class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
+  final GlobalKey _plotKey = GlobalKey();
   String? _dragging; // 'acl1' | 'vindpm'
   int? _dragStartMa;
   int? _dragMa;
@@ -112,6 +113,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                 final vinY = g.yOf((_dragMv ?? ev.userVindpmMv) / 1000.0);
 
                 return Stack(
+                  key: _plotKey,
                   clipBehavior: Clip.none,
                   children: [
                     Positioned.fill(
@@ -126,7 +128,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                         ),
                       ),
                     ),
-                    // Top handle: Target ACL1 (tap = popover, drag = live adjust & commit)
+                    // Top handle: Target ACL1 (tap = popover, horizontal drag = live adjust & commit)
                     if (canDrag)
                       Positioned(
                         left: aclX - 18,
@@ -141,7 +143,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                             key: const Key('vxi_handle_acl1'),
                             behavior: HitTestBehavior.opaque,
                             onTap: widget.onTapAcl1Handle,
-                            onPanStart: (_) {
+                            onHorizontalDragStart: (_) {
                               setState(() {
                                 _dragging = 'acl1';
                                 _dragStartMa = ev.targetAcl1Ma;
@@ -149,8 +151,8 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                               });
                               widget.onPreviewChanged(_dragMa, null);
                             },
-                            onPanUpdate: (d) {
-                              final box = context.findRenderObject() as RenderBox?;
+                            onHorizontalDragUpdate: (d) {
+                              final box = _plotKey.currentContext?.findRenderObject() as RenderBox?;
                               if (box == null) return;
                               final local = box.globalToLocal(d.globalPosition);
                               final a = g.aAt(local.dx);
@@ -160,7 +162,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onPreviewChanged(encoded, null);
                               }
                             },
-                            onPanEnd: (_) {
+                            onHorizontalDragEnd: (_) {
                               final commit = _dragMa;
                               final start = _dragStartMa;
                               setState(() {
@@ -173,7 +175,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onCommitAcl1(commit);
                               }
                             },
-                            onPanCancel: () {
+                            onHorizontalDragCancel: () {
                               setState(() {
                                 _dragging = null;
                                 _dragStartMa = null;
@@ -184,7 +186,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                           ),
                         ),
                       ),
-                    // Right handle: VINDPM floor (tap = popover, drag = live adjust & commit)
+                    // Right handle: VINDPM floor (tap = popover, vertical drag = live adjust & commit)
                     if (canDrag)
                       Positioned(
                         left: vinX - 18,
@@ -199,7 +201,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                             key: const Key('vxi_handle_vindpm'),
                             behavior: HitTestBehavior.opaque,
                             onTap: widget.onTapVindpmHandle,
-                            onPanStart: (_) {
+                            onVerticalDragStart: (_) {
                               setState(() {
                                 _dragging = 'vindpm';
                                 _dragStartMv = ev.userVindpmMv;
@@ -207,8 +209,8 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                               });
                               widget.onPreviewChanged(null, _dragMv);
                             },
-                            onPanUpdate: (d) {
-                              final box = context.findRenderObject() as RenderBox?;
+                            onVerticalDragUpdate: (d) {
+                              final box = _plotKey.currentContext?.findRenderObject() as RenderBox?;
                               if (box == null) return;
                               final local = box.globalToLocal(d.globalPosition);
                               final v = g.vAt(local.dy);
@@ -218,7 +220,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onPreviewChanged(null, stepped);
                               }
                             },
-                            onPanEnd: (_) {
+                            onVerticalDragEnd: (_) {
                               final commit = _dragMv;
                               final start = _dragStartMv;
                               setState(() {
@@ -231,7 +233,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onCommitVindpm(commit);
                               }
                             },
-                            onPanCancel: () {
+                            onVerticalDragCancel: () {
                               setState(() {
                                 _dragging = null;
                                 _dragStartMv = null;

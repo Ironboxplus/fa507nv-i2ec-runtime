@@ -51,13 +51,21 @@ void main() {
 
     // Tap VINDPM handle -> opens precision adjustment dialog
     await tester.tap(find.byKey(const Key('vxi_handle_vindpm')));
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('掉压保护底线 (VINDPM)'), findsWidgets);
     await tester.tap(find.text('取消'));
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
 
     // Drag ACL1 handle horizontally -> must commit new value (not snap back!) and show undo toast
     await tester.drag(find.byKey(const Key('vxi_handle_acl1')), const Offset(80, 0));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('撤销'), findsOneWidget);
+    await tester.tap(find.text('撤销'));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Drag VINDPM handle vertically -> must also commit and show undo toast
+    await tester.drag(find.byKey(const Key('vxi_handle_vindpm')), const Offset(0, 40));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('撤销'), findsOneWidget);
     await tester.tap(find.text('撤销'));
