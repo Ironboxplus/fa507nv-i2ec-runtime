@@ -41,7 +41,7 @@ class RegistersPage extends StatelessWidget {
     '0x15': 'MaxSystemVoltage (mV)',
     '0x37': 'Control5 / Option',
     '0x38': 'T1 / T2 Timing',
-    '0x39': 'Control0',
+    '0x39': 'Control0 (bit2=0 开硬件 VINDPM)',
     '0x3a': 'Information1 (Active Loops)',
     '0x3b': 'AdapterCurrentLimit2 (1mA/LSB @20mΩ)',
     '0x3c': 'Control1 (Turbo / Freq)',

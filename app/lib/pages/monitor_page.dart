@@ -293,7 +293,7 @@ class _MonitorPageState extends State<MonitorPage> {
               children: [
                 LayoutBuilder(
                   builder: (context, constraints) {
-                    final itemW = ((constraints.maxWidth - 40) / 5).clamp(160.0, 260.0);
+                    final itemW = ((constraints.maxWidth - 50) / 6).clamp(155.0, 260.0);
                     return Wrap(
                       spacing: 10,
                       runSpacing: 10,

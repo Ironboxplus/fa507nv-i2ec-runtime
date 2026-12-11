@@ -249,53 +249,93 @@ func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
 	ctrl.SleepFn = func(time.Duration) {}
 	ctrl.NowFn = func() time.Time { return now }
 
-	// Fault 1: hits 2816 -> backs off with 256 mA margin to 2304 mA.
+	// Fault 1: hits 2816 (lastGood=2560) -> multiplicative 75% backoff to 1920 mA,
+	// HW VINDPM enabled (0x39 bit 2 cleared: 0x0064 -> 0x0060), and VINDPM relaxed <= 7500 mV.
 	res1, err := ctrl.Step()
 	if err != nil || res1.Action != "injected_with_backoff" {
 		t.Fatalf("expected backoff on 1st step, got err=%v act=%s", err, res1.Action)
 	}
-	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 2304 {
-		t.Fatalf("expected LearnedCapMA=2304, got %v", ctrl.LearnedCapMA)
+	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 1920 {
+		t.Fatalf("expected multiplicative LearnedCapMA=1920, got %v", ctrl.LearnedCapMA)
+	}
+	if (bus.ISL[ISLRegControl0] & ISLC0DisableVregBit) != 0 {
+		t.Fatalf("expected ISL9238C Control0 bit2 cleared (HW VINDPM on), got 0x%04x", bus.ISL[ISLRegControl0])
+	}
+	if ctrl.VindpmRelaxedMV != PPSRelaxedVindpmMV {
+		t.Fatalf("expected relaxed VINDPM=%d, got %d", PPSRelaxedVindpmMV, ctrl.VindpmRelaxedMV)
 	}
 
-	// Simulate 4 s OCP VBUS drop (< 30 s CapForgetAfter): cap MUST remain latched.
+	// Simulate 4 s OCP VBUS drop (< 30 s CapForgetAfter): cap MUST remain latched, 0x39 restored on Revert.
 	bus.Mem[0x1605] = 0xBF // PDIN# inactive
 	bus.Mem[0x0794] = 0x00
 	_, _ = ctrl.Step()
+	if (bus.ISL[ISLRegControl0] & ISLC0DisableVregBit) == 0 {
+		t.Fatalf("expected Revert to restore Control0 bit2=1 (0x0064), got 0x%04x", bus.ISL[ISLRegControl0])
+	}
 	now = now.Add(4 * time.Second)
 	_, _ = ctrl.Step()
-	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 2304 {
+	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 1920 {
 		t.Fatalf("OCP hiccup wiped LearnedCapMA! got %v", ctrl.LearnedCapMA)
 	}
 
-	// Reconnect after cooldown: must stay <= 2304 mA without tripping 2700 mA brownout!
+	// Reconnect after cooldown: must stay <= 1920 mA without tripping 2700 mA brownout!
 	bus.SetScenario("pps_11v")
 	bus.ACOKDelay = 0
 	bus.BrownoutMA = 2700
 	res2, _ := ctrl.Step()
-	if res2.Action != "injected_and_ramped" || res2.FinalACL1MA != 2304 {
-		t.Fatalf("expected stable ramp to retained 2304mA, got act=%s final=%d", res2.Action, res2.FinalACL1MA)
+	if res2.Action != "injected_and_ramped" || res2.FinalACL1MA != 1920 {
+		t.Fatalf("expected stable ramp to retained 1920mA, got act=%s final=%d", res2.Action, res2.FinalACL1MA)
 	}
 
-	// Force 2 more faults inside 60 s -> circuit breaker MUST trip at 3 faults.
+	// Delayed thermal OPP drop after 45 s (> old 15 s EarlyDropWindow!) returning in 4 s:
+	// MUST be recognized as OCP hiccup and step 1920 -> 1536 mA WITHOUT tripping the breaker!
+	now = now.Add(45 * time.Second)
+	bus.Mem[0x1605] = 0xBF
+	bus.Mem[0x0794] = 0x00
+	_, _ = ctrl.Step() // records pendingDropMA=1920
+	now = now.Add(4 * time.Second)
+	bus.SetScenario("pps_11v")
+	bus.ACOKDelay = 0
+	resCool, _ := ctrl.Step()
+	if resCool.Action != "fault_cooldown" || ctrl.Tripped {
+		t.Fatalf("expected non-tripped cooldown after 45s OPP hiccup, got act=%s tripped=%v", resCool.Action, ctrl.Tripped)
+	}
+	if ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 1536 {
+		t.Fatalf("expected 80%% step-down to 1536mA, got %v", ctrl.LearnedCapMA)
+	}
+	now = now.Add(10 * time.Second)
+	res3, _ := ctrl.Step()
+	if res3.Action != "injected_and_ramped" || res3.FinalACL1MA != 1536 {
+		t.Fatalf("expected stable convergence at 1536mA, got act=%s final=%d", res3.Action, res3.FinalACL1MA)
+	}
+
+	// Now force a floor-level brownout at 768 mA -> unsteppable cap (512 mA) on fault #3 -> MUST trip!
 	now = now.Add(5 * time.Second)
-	bus.BrownoutMA = 1000
-	bus.ISL[ISLRegInfo2] = 0x0116 // lose ACOK (#2)
-	resLost, _ := ctrl.Step()
-	if resLost.Action != "reverted_lost_acok" {
-		t.Fatalf("expected reverted_lost_acok on fault #2, got %s", resLost.Action)
+	bus.BrownoutMA = 600
+	bus.ISL[ISLRegInfo2] = 0x0116
+	_, _ = ctrl.Step() // fault #3 (1536->1216, still steppable -> does NOT give up yet!)
+	if ctrl.Tripped {
+		t.Fatalf("breaker tripped prematurely while still steppable at %v mA", ctrl.LearnedCapMA)
 	}
 	now = now.Add(10 * time.Second)
 	bus.SetScenario("pps_11v")
 	bus.ACOKDelay = 0
-	bus.BrownoutMA = 600 // fail at 768 mA (#3)
+	bus.BrownoutMA = 600 // fails at 768 mA -> drops to floor 512 mA (unsteppable!) -> trips!
 	_, _ = ctrl.Step()
 	if !ctrl.Tripped || ctrl.ActiveInjected {
-		t.Fatalf("expected circuit breaker tripped & reverted after 3 faults in 60 s, tripped=%v active=%v", ctrl.Tripped, ctrl.ActiveInjected)
+		t.Fatalf("expected circuit breaker tripped & reverted at floor 512 mA, tripped=%v active=%v", ctrl.Tripped, ctrl.ActiveInjected)
 	}
 	resTrip, _ := ctrl.Step()
 	if resTrip.Action != "fault_tripped" {
 		t.Fatalf("expected fault_tripped action, got %s", resTrip.Action)
+	}
+
+	// If charger falls back to native Fixed PD (9V/2A=18W), Case 3 MUST unblock and boost cleanly!
+	bus.SetScenario("pd_low_20w")
+	bus.ACOKDelay = 0
+	resFixed, _ := ctrl.Step()
+	if ctrl.Tripped || resFixed.Action != "boosted_low_power_pd" || resFixed.FinalACL1MA != 1996 {
+		t.Fatalf("expected Fixed PD fallback recovery, got tripped=%v act=%s final=%d", ctrl.Tripped, resFixed.Action, resFixed.FinalACL1MA)
 	}
 
 	// Real sustained unplug >= 30 s clears cap and breaker.
@@ -304,7 +344,7 @@ func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
 	_, _ = ctrl.Step()
 	now = now.Add(31 * time.Second)
 	_, _ = ctrl.Step()
-	if ctrl.Tripped || ctrl.LearnedCapMA != nil {
+	if ctrl.Tripped || ctrl.LearnedCapMA != nil || ctrl.VindpmRelaxedMV != 0 {
 		t.Fatalf("expected cap & breaker cleared after 31 s unplug, tripped=%v cap=%v", ctrl.Tripped, ctrl.LearnedCapMA)
 	}
 }

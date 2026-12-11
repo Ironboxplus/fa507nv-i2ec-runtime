@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	ServiceVersion = "2.0.3"
+	ServiceVersion = "2.1.0"
 
 	SMBus4HostA  uint16 = 0x1CA0
 	SMBus4HoCtl  uint16 = 0x1CA1
@@ -28,6 +28,7 @@ const (
 
 	ISLRegChgCur    uint8 = 0x14
 	ISLRegMaxVsys   uint8 = 0x15
+	ISLRegControl0  uint8 = 0x39
 	ISLRegInfo1     uint8 = 0x3A
 	ISLRegACL2      uint8 = 0x3B
 	ISLRegACL1      uint8 = 0x3F
@@ -37,20 +38,24 @@ const (
 	ISLRegMfrID     uint8 = 0xFE
 	ISLRegDevID     uint8 = 0xFF
 
-	ISLMfrIDExpected uint16 = 0x0049
-	ISLDevIDExpected uint16 = 0x000C
-	ISLInfo2ACOKBit  uint16 = 1 << 14
+	ISLMfrIDExpected    uint16 = 0x0049
+	ISLDevIDExpected    uint16 = 0x000C
+	ISLInfo2ACOKBit     uint16 = 1 << 14
+	ISLC0DisableVregBit uint16 = 1 << 2 // Control0 (0x39) bit 2: 0=enable HW VINDPM, 1=disable
 
 	HardMaxMA      = 4500
 	SoftStartWatts = 15
 	SoftStartMV    = 5000
 	SoftStartMA    = 1500
 
-	DefaultCapForgetAfter = 30 * time.Second
-	DefaultFaultWindow    = 60 * time.Second
-	DefaultFaultTripCount = 3
-	DefaultFaultCooldown  = 3 * time.Second
-	EarlyDropWindow       = 15 * time.Second
+	DefaultCapForgetAfter  = 30 * time.Second
+	DefaultFaultWindow     = 120 * time.Second
+	DefaultFaultTripCount  = 3
+	DefaultHardFaultMax    = 6
+	DefaultFaultCooldown   = 3 * time.Second
+	DefaultOCPHiccupMaxGap = 15 * time.Second
+	FaultFloorMA           = 768
+	PPSRelaxedVindpmMV     = 7500
 
 	ECPDOBufAddr uint16 = 0x0A90
 )
@@ -87,7 +92,8 @@ var ProfileList = []ProfileMeta{
 	{ID: "5v-3a", Title: "5V 3A 满载", Subtitle: "优质 QC / 5V 3A 头 · 已实机验证", NominalV: 5.0, TargetMA: 2800, VindpmMV: 4440, EstW: 14.0},
 	{ID: "9v", Title: "9V 诱骗", Subtitle: "外置 QC 9V 诱骗线 / 低功率 9V", NominalV: 9.0, TargetMA: 2000, VindpmMV: 8190, EstW: 18.0},
 	{ID: "12v", Title: "12V 诱骗", Subtitle: "外置 QC 12V 诱骗线 / 12V 输入", NominalV: 12.0, TargetMA: 2000, VindpmMV: 10920, EstW: 24.0},
-	{ID: "pps-11v", Title: "PPS 11V", Subtitle: "11V/4.5A APDO · 实机插头后待验证", NominalV: 11.0, TargetMA: 3800, VindpmMV: 9500, EstW: 41.8},
+	{ID: "pps-20w", Title: "PPS 20W 稳态", Subtitle: "20W / 限功率 4.5A PPS 头 · 零过流稳充", NominalV: 11.0, TargetMA: 1792, VindpmMV: 7500, EstW: 19.7},
+	{ID: "pps-11v", Title: "PPS 11V 高功", Subtitle: "33W+ 实标 PPS 头 · 开硬件 VINDPM", NominalV: 11.0, TargetMA: 3800, VindpmMV: 8500, EstW: 41.8},
 }
 
 func FindProfile(id string) (ProfileMeta, bool) {
@@ -451,8 +457,10 @@ type ChargerStatus struct {
 	ChgCurMA      int    `json:"chg_cur_ma"`
 	MaxVsysMV     *int   `json:"max_vsys_mv"`
 	ACProchotMA   *int   `json:"acprochot_ma"`
-	Vindpm        string `json:"vindpm"`
-	VindpmMVApprox int   `json:"vindpm_mv_approx"`
+	Vindpm         string `json:"vindpm"`
+	VindpmMVApprox int    `json:"vindpm_mv_approx"`
+	Control0       string `json:"control0"`
+	HWVindpmActive bool   `json:"hw_vindpm_active"`
 }
 
 func DecodeICStateLabel(stateBits int, acok bool) string {
@@ -476,51 +484,62 @@ func DecodeICStateLabel(stateBits int, acok bool) string {
 }
 
 type HotfixController struct {
-	Bus            ECBus
-	TargetMA       int
-	VindpmMV       int
-	RampStepMA     int
-	RampDelay      time.Duration
-	ACOKWait       time.Duration
-	ACOKPoll       time.Duration
-	CapForgetAfter time.Duration
-	FaultWindow    time.Duration
-	FaultTripCount int
-	FaultCooldown  time.Duration
-	SleepFn        func(time.Duration)
-	NowFn          func() time.Time
-	AbortFn        func() bool
-	ActiveInjected bool
-	PDReadMasked   bool
-	AppliedACL1MA  int
-	LearnedCapMA   *int
-	Tripped        bool
-	TripReason     string
-	History        []string
+	Bus             ECBus
+	TargetMA        int
+	VindpmMV        int
+	RampStepMA      int
+	RampDelay       time.Duration
+	ACOKWait        time.Duration
+	ACOKPoll        time.Duration
+	CapForgetAfter  time.Duration
+	OCPHiccupMaxGap time.Duration
+	FaultWindow     time.Duration
+	FaultTripCount  int
+	HardFaultMax    int
+	FaultCooldown   time.Duration
+	SleepFn         func(time.Duration)
+	NowFn           func() time.Time
+	AbortFn         func() bool
+	ActiveInjected  bool
+	PDReadMasked    bool
+	HWVindpmEnabled bool
+	AppliedACL1MA   int
+	LearnedCapMA    *int
+	VindpmRelaxedMV int
+	Tripped         bool
+	TripReason      string
+	History         []string
 
-	unpluggedSince time.Time
-	hasUnplugged   bool
-	lastInjectAt   time.Time
-	lastFaultAt    time.Time
-	cooldownUntil  time.Time
-	faultTimes     []time.Time
+	savedControl0    uint16
+	hasSavedControl0 bool
+	unpluggedSince   time.Time
+	hasUnplugged     bool
+	pendingDropAt    time.Time
+	pendingDropMA    int
+	hasPendingDrop   bool
+	lastInjectAt     time.Time
+	lastFaultAt      time.Time
+	cooldownUntil    time.Time
+	faultTimes       []time.Time
 }
 
 func NewHotfixController(bus ECBus, targetMA, vindpmMV int) *HotfixController {
 	return &HotfixController{
-		Bus:            bus,
-		TargetMA:       targetMA,
-		VindpmMV:       vindpmMV,
-		RampStepMA:     256,
-		RampDelay:      300 * time.Millisecond,
-		ACOKWait:       3 * time.Second,
-		ACOKPoll:       250 * time.Millisecond,
-		CapForgetAfter: DefaultCapForgetAfter,
-		FaultWindow:    DefaultFaultWindow,
-		FaultTripCount: DefaultFaultTripCount,
-		FaultCooldown:  DefaultFaultCooldown,
-		SleepFn:        time.Sleep,
-		NowFn:          time.Now,
+		Bus:             bus,
+		TargetMA:        targetMA,
+		VindpmMV:        vindpmMV,
+		RampStepMA:      256,
+		RampDelay:       300 * time.Millisecond,
+		ACOKWait:        3 * time.Second,
+		ACOKPoll:        250 * time.Millisecond,
+		CapForgetAfter:  DefaultCapForgetAfter,
+		OCPHiccupMaxGap: DefaultOCPHiccupMaxGap,
+		FaultWindow:     DefaultFaultWindow,
+		FaultTripCount:  DefaultFaultTripCount,
+		HardFaultMax:    DefaultHardFaultMax,
+		FaultCooldown:   DefaultFaultCooldown,
+		SleepFn:         time.Sleep,
+		NowFn:           time.Now,
 	}
 }
 
@@ -542,6 +561,13 @@ func (c *HotfixController) capForgetAfter() time.Duration {
 	return DefaultCapForgetAfter
 }
 
+func (c *HotfixController) ocpHiccupMaxGap() time.Duration {
+	if c.OCPHiccupMaxGap > 0 {
+		return c.OCPHiccupMaxGap
+	}
+	return DefaultOCPHiccupMaxGap
+}
+
 func (c *HotfixController) faultWindow() time.Duration {
 	if c.FaultWindow > 0 {
 		return c.FaultWindow
@@ -556,6 +582,13 @@ func (c *HotfixController) faultTripCount() int {
 	return DefaultFaultTripCount
 }
 
+func (c *HotfixController) hardFaultMax() int {
+	if c.HardFaultMax > 0 {
+		return c.HardFaultMax
+	}
+	return DefaultHardFaultMax
+}
+
 func (c *HotfixController) faultCooldown() time.Duration {
 	if c.FaultCooldown > 0 {
 		return c.FaultCooldown
@@ -563,15 +596,63 @@ func (c *HotfixController) faultCooldown() time.Duration {
 	return DefaultFaultCooldown
 }
 
-func (c *HotfixController) latchCap(capMA int) {
+// computeBrownoutCap computes a conservative multiplicative backoff (75% of
+// lastGood, at least -384 mA, rounded down to 64 mA) so a 20W charger tripping
+// OCP at 2816 mA jumps straight to ~1920 mA instead of burning 4 linear steps.
+func computeBrownoutCap(lastGood, step int) int {
+	if step < 64 {
+		step = 256
+	}
+	pctCap := int(float64(lastGood)*0.75) &^ 63
+	minDrop := step
+	if minDrop < 384 {
+		minDrop = 384
+	}
+	linCap := lastGood - minDrop
+	capMA := pctCap
+	if linCap < capMA {
+		capMA = linCap
+	}
+	if capMA < 512 {
+		capMA = 512
+	}
+	return int(EncodeACL1MA(capMA))
+}
+
+// computeOverloadCap computes an 80% multiplicative step-down (at least -256 mA,
+// rounded down to 64 mA) after a delayed OPP/thermal disconnect or ACOK loss.
+func computeOverloadCap(appliedMA, step int) int {
+	if step < 64 {
+		step = 256
+	}
+	pctCap := int(float64(appliedMA)*0.80) &^ 63
+	linCap := appliedMA - step
+	capMA := pctCap
+	if linCap < capMA {
+		capMA = linCap
+	}
+	if capMA < 512 {
+		capMA = 512
+	}
+	return int(EncodeACL1MA(capMA))
+}
+
+// latchCap lowers LearnedCapMA and reports whether it strictly decreased to an
+// untested level above FaultFloorMA (meaning we can still converge safely).
+func (c *HotfixController) latchCap(capMA int) bool {
 	if capMA < 512 {
 		capMA = 512
 	}
 	capMA = int(EncodeACL1MA(capMA))
+	prev := HardMaxMA + 1
+	if c.LearnedCapMA != nil {
+		prev = *c.LearnedCapMA
+	}
 	if c.LearnedCapMA == nil || capMA < *c.LearnedCapMA {
 		v := capMA
 		c.LearnedCapMA = &v
 	}
+	return capMA < prev && capMA > FaultFloorMA
 }
 
 func (c *HotfixController) pruneFaults(now time.Time) {
@@ -601,19 +682,33 @@ func (c *HotfixController) CooldownRemainingS() float64 {
 	return math.Round(rem*10.0) / 10.0
 }
 
-func (c *HotfixController) recordFault(reason string) {
+// recordFault implements ChromeOS-inspired convergence: do not permanently give
+// up at 3 faults if we just stepped LearnedCapMA down to an untested current
+// above FaultFloorMA; trip only at floor/no_acok (>=3) or hard ceiling (>=6).
+func (c *HotfixController) recordFault(reason string, canStepLower bool) {
 	now := c.now()
 	c.pruneFaults(now)
 	c.faultTimes = append(c.faultTimes, now)
 	c.lastFaultAt = now
-	if len(c.faultTimes) >= c.faultTripCount() {
+	limit := c.faultTripCount()
+	if canStepLower {
+		limit = c.hardFaultMax()
+		if limit < c.faultTripCount() {
+			limit = c.faultTripCount()
+		}
+	}
+	if len(c.faultTimes) >= limit {
 		c.Tripped = true
 		c.TripReason = reason
 		c.cooldownUntil = time.Time{}
 		c.History = append(c.History, fmt.Sprintf("fault_tripped:%dx_in_%ds(%s)", len(c.faultTimes), int(c.faultWindow().Seconds()), reason))
 		return
 	}
-	cd := c.faultCooldown() * time.Duration(len(c.faultTimes))
+	mult := len(c.faultTimes)
+	if mult > 2 {
+		mult = 2
+	}
+	cd := c.faultCooldown() * time.Duration(mult)
 	c.cooldownUntil = now.Add(cd)
 }
 
@@ -623,6 +718,7 @@ func (c *HotfixController) ResetFaults() {
 	c.TripReason = ""
 	c.cooldownUntil = time.Time{}
 	c.lastFaultAt = time.Time{}
+	c.hasPendingDrop = false
 }
 
 func (c *HotfixController) sleep(d time.Duration) {
@@ -701,6 +797,10 @@ func (c *HotfixController) ReadChargerStatus(extra bool) ChargerStatus {
 		res.VindpmMVApprox = int(math.Round(float64((vindpm>>8)&0x3F) * 341.33))
 	}
 	if extra {
+		if c0, _, ok, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegControl0); ok {
+			res.Control0 = fmt.Sprintf("0x%04x", c0)
+			res.HWVindpmActive = (c0 & ISLC0DisableVregBit) == 0
+		}
 		if mv, _, ok, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegMaxVsys); ok {
 			v := int(mv & 0x7FF8)
 			res.MaxVsysMV = &v
@@ -777,15 +877,63 @@ func RecoverStaleIT8857Flag(bus ECBus) (bool, uint8, error) {
 	return true, cur, nil
 }
 
+// enableHWVindpm clears ISL9238C Control0 (0x39) bit 2 (ISL923X_C0_DISABLE_VREG),
+// matching ChromiumOS EC driver/charger/isl923x.c:isl923x_set_hw_ramp(chgnum, 1).
+// Stock FA507NV EC initializes 0x39=0x0064 (bit 2 = 1), which disables the analog
+// input voltage regulation loop so writes to 0x4B have no effect until bit 2 is cleared.
+func (c *HotfixController) enableHWVindpm() bool {
+	c0, _, ok, err := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegControl0)
+	if err != nil || !ok {
+		return false
+	}
+	if !c.hasSavedControl0 {
+		c.savedControl0 = c0
+		c.hasSavedControl0 = true
+	}
+	if (c0 & ISLC0DisableVregBit) == 0 {
+		c.HWVindpmEnabled = true
+		return true
+	}
+	newC0 := c0 &^ ISLC0DisableVregBit
+	if _, okW, errW := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegControl0, newC0); errW != nil || !okW {
+		c.History = append(c.History, "hw_vindpm_enable_failed")
+		return false
+	}
+	rb, _, okRb, _ := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegControl0)
+	if !okRb || (rb&ISLC0DisableVregBit) != 0 {
+		c.History = append(c.History, fmt.Sprintf("hw_vindpm_rb_mismatch:0x%04x", rb))
+		return false
+	}
+	c.HWVindpmEnabled = true
+	c.History = append(c.History, fmt.Sprintf("hw_vindpm:on(0x39:0x%04x->0x%04x)", c0, rb))
+	return true
+}
+
+func (c *HotfixController) restoreHWVindpm() {
+	if !c.hasSavedControl0 {
+		c.HWVindpmEnabled = false
+		return
+	}
+	if (c.savedControl0 & ISLC0DisableVregBit) != 0 {
+		if cur, _, ok, err := c.Bus.SMBus4ReadWord(ISL9238Addr8, ISLRegControl0); err == nil && ok {
+			_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegControl0, cur|ISLC0DisableVregBit)
+		}
+	}
+	c.HWVindpmEnabled = false
+	c.hasSavedControl0 = false
+}
+
 func (c *HotfixController) Revert(reason string) {
 	wasMasked := c.PDReadMasked
 	c.unmaskECPDRead()
+	c.restoreHWVindpm()
 	if c.ActiveInjected {
 		_ = c.Bus.Write8(0x05BF, 0)
 		_ = c.Bus.Write8(0x05C0, 0)
 		_ = c.Bus.Write8(0x05C1, 0)
 		_ = c.Bus.Write8(0x05C2, 0)
 		_ = c.Bus.Write8(0x05C3, 0)
+		_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, 0x0C00)
 		c.ActiveInjected = false
 		c.AppliedACL1MA = 0
 		c.History = append(c.History, "revert:"+reason)
@@ -805,6 +953,7 @@ func (c *HotfixController) ClearLearnedCap() {
 		c.History = append(c.History, fmt.Sprintf("clear_cap:%d", *c.LearnedCapMA))
 		c.LearnedCapMA = nil
 	}
+	c.VindpmRelaxedMV = 0
 	if c.Tripped || len(c.faultTimes) > 0 {
 		c.History = append(c.History, "clear_fault_breaker")
 	}
@@ -823,11 +972,17 @@ type RampTracePoint struct {
 
 func (c *HotfixController) rampACL1(targetMA, vindpmMV, startMA int) (bool, int, []RampTracePoint) {
 	trace := make([]RampTracePoint, 0, 12)
+	if c.VindpmRelaxedMV > 0 && c.VindpmRelaxedMV < vindpmMV {
+		vindpmMV = c.VindpmRelaxedMV
+	}
 	vindpmCode := EncodeVindpmMV(vindpmMV)
+	// Program 0x4B threshold BEFORE clearing Control0 bit 2 so the analog VINDPM
+	// loop never activates with a stale voltage reference.
 	if _, ok, err := c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegVINDPM, vindpmCode); err != nil || !ok {
 		c.History = append(c.History, "vindpm_write_failed")
 		return false, 0, trace
 	}
+	c.enableHWVindpm()
 	effective := targetMA
 	if c.LearnedCapMA != nil && *c.LearnedCapMA < effective {
 		effective = *c.LearnedCapMA
@@ -888,15 +1043,15 @@ func (c *HotfixController) rampACL1(targetMA, vindpmMV, startMA int) (bool, int,
 		}
 		trace = append(trace, pt)
 		if !acok {
-			safeCap := lastGood - step
-			if safeCap < 512 {
-				safeCap = 512
-			}
+			safeCap := computeBrownoutCap(lastGood, step)
 			_, _, _ = c.Bus.SMBus4WriteWord(ISL9238Addr8, ISLRegACL1, EncodeACL1MA(safeCap))
-			c.latchCap(safeCap)
+			steppable := c.latchCap(safeCap)
+			if vindpmMV > PPSRelaxedVindpmMV {
+				c.VindpmRelaxedMV = PPSRelaxedVindpmMV
+			}
 			c.AppliedACL1MA = safeCap
-			c.History = append(c.History, fmt.Sprintf("brownout_backoff:%d->%d(margin)", nxt, safeCap))
-			c.recordFault(fmt.Sprintf("brownout_%dmA", nxt))
+			c.History = append(c.History, fmt.Sprintf("brownout_backoff:%d->%d(75pct)", nxt, safeCap))
+			c.recordFault(fmt.Sprintf("brownout_%dmA", nxt), steppable)
 			return false, safeCap, trace
 		}
 		lastGood = code
@@ -930,6 +1085,7 @@ func (c *HotfixController) ApplyLiveLimits(targetMA, vindpmMV int) (bool, int, b
 	}
 	c.TargetMA = targetMA
 	c.VindpmMV = vindpmMV
+	c.VindpmRelaxedMV = 0
 	if !c.ActiveInjected && c.AppliedACL1MA == 0 {
 		c.History = append(c.History, fmt.Sprintf("config_updated:%dmA:%dmV", targetMA, vindpmMV))
 		return false, 0, true, nil
@@ -959,24 +1115,21 @@ func (c *HotfixController) Step() (StepResult, error) {
 	if !c.safeToOperate(st) {
 		now := c.now()
 		if c.ActiveInjected || c.AppliedACL1MA > 0 {
-			// If USB-C dropped right after injection (charger OCP hiccup) without
-			// an already-recorded brownout fault in the past 2 s, step cap down.
-			if !st.BarrelAC && !c.lastInjectAt.IsZero() && now.Sub(c.lastInjectAt) <= EarlyDropWindow &&
+			// Record drop timestamp/current without immediately blaming the user:
+			// if USB-C comes back within ocpHiccupMaxGap (15 s), it was an OCP/OPP
+			// hiccup even if it happened minutes after injection.
+			if !st.BarrelAC && c.AppliedACL1MA > 0 &&
 				(c.lastFaultAt.IsZero() || now.Sub(c.lastFaultAt) > 2*time.Second) {
-				if c.AppliedACL1MA > 512 {
-					step := c.RampStepMA
-					if step < 64 {
-						step = 256
-					}
-					c.latchCap(c.AppliedACL1MA - step)
-				}
-				c.recordFault(fmt.Sprintf("early_drop_%dmA", c.AppliedACL1MA))
+				c.pendingDropAt = now
+				c.pendingDropMA = c.AppliedACL1MA
+				c.hasPendingDrop = true
 			}
 			c.Revert("unsafe_or_unplugged")
 		}
 		if st.BarrelAC {
 			c.hasUnplugged = false
 			c.LearnedCapMA = nil
+			c.VindpmRelaxedMV = 0
 			c.ResetFaults()
 		} else if !st.PDINActive || !st.PortBSinkConnected() {
 			// Retain LearnedCapMA and fault breaker across brief OCP hiccups (< 30 s).
@@ -985,6 +1138,7 @@ func (c *HotfixController) Step() (StepResult, error) {
 				c.hasUnplugged = true
 			} else if now.Sub(c.unpluggedSince) >= c.capForgetAfter() {
 				c.LearnedCapMA = nil
+				c.VindpmRelaxedMV = 0
 				c.ResetFaults()
 			}
 		}
@@ -992,9 +1146,41 @@ func (c *HotfixController) Step() (StepResult, error) {
 	}
 	c.hasUnplugged = false
 
+	// Confirm an all-time OCP/OPP hiccup if USB-C returned within 15 s of dropping.
+	if c.hasPendingDrop {
+		gap := c.now().Sub(c.pendingDropAt)
+		dropMA := c.pendingDropMA
+		c.hasPendingDrop = false
+		if gap <= c.ocpHiccupMaxGap() {
+			nextCap := computeOverloadCap(dropMA, c.RampStepMA)
+			steppable := c.latchCap(nextCap)
+			if c.VindpmMV > PPSRelaxedVindpmMV {
+				c.VindpmRelaxedMV = PPSRelaxedVindpmMV
+			}
+			c.History = append(c.History, fmt.Sprintf("ocp_hiccup_backoff:%dmA->%dmA(gap=%.1fs)", dropMA, nextCap, gap.Seconds()))
+			c.recordFault(fmt.Sprintf("ocp_hiccup_%dmA", dropMA), steppable)
+		}
+	}
+
 	// Case 1: High-power >=45W native PD -> never interfere!
 	if st.State05B7 == 2 && st.ActW >= 45 && !c.ActiveInjected {
+		if c.Tripped {
+			c.ResetFaults()
+			c.LearnedCapMA = nil
+			c.VindpmRelaxedMV = 0
+		}
 		return StepResult{Action: "passthrough_high_power_pd", EC: st}, nil
+	}
+
+	// If a charger fell back from PPS APDO to a genuine native Fixed PD contract (<45W),
+	// never let a prior PPS breaker keep it trapped at 512 mA.
+	if st.State05B7 == 2 && st.GPD0 && st.ActW > 0 && st.ActW < 45 && !c.ActiveInjected && c.AppliedACL1MA == 0 {
+		if c.Tripped {
+			c.ResetFaults()
+			c.LearnedCapMA = nil
+			c.VindpmRelaxedMV = 0
+			c.History = append(c.History, fmt.Sprintf("fixed_pd_fallback_recovery:%dmV/%dmA", st.ActMV, st.ActMA))
+		}
 	}
 
 	// Circuit breaker: stop hammering a charger after repeated OCP / disconnect faults.
@@ -1056,7 +1242,7 @@ func (c *HotfixController) Step() (StepResult, error) {
 		}
 		if !st2.GPD0 || !chg.ACOK {
 			c.Revert(fmt.Sprintf("soft_start_no_acok(gpd0=%v,info2=%s)", st2.GPD0, chg.Info2))
-			c.recordFault("no_acok")
+			c.recordFault("no_acok", false)
 			return StepResult{Action: "aborted_no_acok", EC: st2, Charger: &chg}, nil
 		}
 
@@ -1130,20 +1316,24 @@ func (c *HotfixController) Step() (StepResult, error) {
 		if c.PDReadMasked {
 			b1, _, okB1, _ := c.Bus.SMBus4ReadByte(IT8857Addr8, 0xB1)
 			if !okB1 || (b1&0x01) == 0 || (b1&0x10) != 0 {
+				if (b1 & 0x10) == 0 && c.AppliedACL1MA > 0 &&
+					(c.lastFaultAt.IsZero() || c.now().Sub(c.lastFaultAt) > 2*time.Second) {
+					c.pendingDropAt = c.now()
+					c.pendingDropMA = c.AppliedACL1MA
+					c.hasPendingDrop = true
+				}
 				c.Revert(fmt.Sprintf("it8857_detached_or_otg(0x%02x)", b1))
 				return StepResult{Action: "reverted_it8857_detached", EC: st}, nil
 			}
 		}
 		chg := c.ReadChargerStatus(true)
 		if !chg.ACOK {
-			if c.AppliedACL1MA > 512 {
-				step := c.RampStepMA
-				if step < 64 {
-					step = 256
-				}
-				c.latchCap(c.AppliedACL1MA - step)
+			nextCap := computeOverloadCap(c.AppliedACL1MA, c.RampStepMA)
+			steppable := c.latchCap(nextCap)
+			if c.VindpmMV > PPSRelaxedVindpmMV {
+				c.VindpmRelaxedMV = PPSRelaxedVindpmMV
 			}
-			c.recordFault(fmt.Sprintf("lost_acok_%dmA", c.AppliedACL1MA))
+			c.recordFault(fmt.Sprintf("lost_acok_%dmA", c.AppliedACL1MA), steppable)
 			c.Revert(fmt.Sprintf("lost_acok(%s)", chg.Info2))
 			return StepResult{Action: "reverted_lost_acok", EC: st, Charger: &chg}, nil
 		}
