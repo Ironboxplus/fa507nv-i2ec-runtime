@@ -390,7 +390,7 @@ PowerEvaluation evaluateSnapshot(
   String clampWhere = 'input';
   String rightBadgeText;
   String rightBadgeTone;
-  String vxiFooterText = '电压底线高于带载曲线就会把输入压死；留出 1–2.5 V 余量既防掉电又不扼流。轻点手柄精调，长按圆钮拖动。';
+  String vxiFooterText = '电压底线高于带载曲线就会把输入压死；留出 1–2.5 V 余量既防掉电又不扼流。轻点手柄精调，拖拽圆钮直接调整。';
   String vxiFooterTone = 'info';
 
   if (adapterKind == 'barrel') {

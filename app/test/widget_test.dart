@@ -56,6 +56,13 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pump(const Duration(milliseconds: 100));
 
+    // Drag ACL1 handle horizontally -> must commit new value (not snap back!) and show undo toast
+    await tester.drag(find.byKey(const Key('vxi_handle_acl1')), const Offset(80, 0));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('撤销'), findsOneWidget);
+    await tester.tap(find.text('撤销'));
+    await tester.pump(const Duration(milliseconds: 100));
+
     // Toggle theme (dark -> light) cleanly
     await tester.tap(find.byKey(const Key('btn_toggle_theme')));
     await tester.pump(const Duration(milliseconds: 100));

@@ -33,7 +33,9 @@ class VxIWorkspaceCard extends StatefulWidget {
 
 class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
   String? _dragging; // 'acl1' | 'vindpm'
+  int? _dragStartMa;
   int? _dragMa;
+  int? _dragStartMv;
   int? _dragMv;
 
   static const double _padL = 42;
@@ -124,7 +126,7 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                         ),
                       ),
                     ),
-                    // Top handle: Target ACL1 (tap = popover, long press = drag)
+                    // Top handle: Target ACL1 (tap = popover, drag = live adjust & commit)
                     if (canDrag)
                       Positioned(
                         left: aclX - 18,
@@ -139,14 +141,15 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                             key: const Key('vxi_handle_acl1'),
                             behavior: HitTestBehavior.opaque,
                             onTap: widget.onTapAcl1Handle,
-                            onLongPressStart: (_) {
+                            onPanStart: (_) {
                               setState(() {
                                 _dragging = 'acl1';
+                                _dragStartMa = ev.targetAcl1Ma;
                                 _dragMa = ev.targetAcl1Ma;
                               });
                               widget.onPreviewChanged(_dragMa, null);
                             },
-                            onLongPressMoveUpdate: (d) {
+                            onPanUpdate: (d) {
                               final box = context.findRenderObject() as RenderBox?;
                               if (box == null) return;
                               final local = box.globalToLocal(d.globalPosition);
@@ -157,21 +160,31 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onPreviewChanged(encoded, null);
                               }
                             },
-                            onLongPressEnd: (_) {
+                            onPanEnd: (_) {
                               final commit = _dragMa;
+                              final start = _dragStartMa;
                               setState(() {
                                 _dragging = null;
+                                _dragStartMa = null;
                                 _dragMa = null;
                               });
                               widget.onPreviewChanged(null, null);
-                              if (commit != null && commit != ev.targetAcl1Ma) {
+                              if (commit != null && commit != start) {
                                 widget.onCommitAcl1(commit);
                               }
+                            },
+                            onPanCancel: () {
+                              setState(() {
+                                _dragging = null;
+                                _dragStartMa = null;
+                                _dragMa = null;
+                              });
+                              widget.onPreviewChanged(null, null);
                             },
                           ),
                         ),
                       ),
-                    // Right handle: VINDPM floor (tap = popover, long press = drag)
+                    // Right handle: VINDPM floor (tap = popover, drag = live adjust & commit)
                     if (canDrag)
                       Positioned(
                         left: vinX - 18,
@@ -186,14 +199,15 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                             key: const Key('vxi_handle_vindpm'),
                             behavior: HitTestBehavior.opaque,
                             onTap: widget.onTapVindpmHandle,
-                            onLongPressStart: (_) {
+                            onPanStart: (_) {
                               setState(() {
                                 _dragging = 'vindpm';
+                                _dragStartMv = ev.userVindpmMv;
                                 _dragMv = ev.userVindpmMv;
                               });
                               widget.onPreviewChanged(null, _dragMv);
                             },
-                            onLongPressMoveUpdate: (d) {
+                            onPanUpdate: (d) {
                               final box = context.findRenderObject() as RenderBox?;
                               if (box == null) return;
                               final local = box.globalToLocal(d.globalPosition);
@@ -204,16 +218,26 @@ class _VxIWorkspaceCardState extends State<VxIWorkspaceCard> {
                                 widget.onPreviewChanged(null, stepped);
                               }
                             },
-                            onLongPressEnd: (_) {
+                            onPanEnd: (_) {
                               final commit = _dragMv;
+                              final start = _dragStartMv;
                               setState(() {
                                 _dragging = null;
+                                _dragStartMv = null;
                                 _dragMv = null;
                               });
                               widget.onPreviewChanged(null, null);
-                              if (commit != null && commit != ev.userVindpmMv) {
+                              if (commit != null && commit != start) {
                                 widget.onCommitVindpm(commit);
                               }
+                            },
+                            onPanCancel: () {
+                              setState(() {
+                                _dragging = null;
+                                _dragStartMv = null;
+                                _dragMv = null;
+                              });
+                              widget.onPreviewChanged(null, null);
                             },
                           ),
                         ),
@@ -398,7 +422,7 @@ class _VxIPainter extends CustomPainter {
 
     _drawText(
       canvas,
-      '输入电流 (A) · 轻点手柄精调 / 长按拖动',
+      '输入电流 (A) · 轻点手柄精调 / 拖拽直调',
       Offset(g.r, g.b + 24),
       size: 9.6,
       color: palette.inkMuted,
