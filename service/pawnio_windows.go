@@ -204,27 +204,30 @@ func NewIT5570LiveBus(dllPath, modulePath string) (*IT5570LiveBus, string, strin
 	return &IT5570LiveBus{client: c}, c.dllPath, c.moduleSource, nil
 }
 
-func (b *IT5570LiveBus) clearSMBus4Pause(fallback uint8) {
-	if cur, err := b.Read8(ECSMBus4PauseAddr); err == nil {
-		_ = b.Write8(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
+func (b *IT5570LiveBus) clearSMBus4PauseLocked(fallback uint8) {
+	if cur, err := b.read8Locked(ECSMBus4PauseAddr); err == nil {
+		_ = b.write8Locked(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
 	} else {
-		_ = b.Write8(ECSMBus4PauseAddr, fallback&^ECSMBus4PauseBit)
+		_ = b.write8Locked(ECSMBus4PauseAddr, fallback&^ECSMBus4PauseBit)
 	}
 }
 
 func (b *IT5570LiveBus) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.client != nil {
-		if cur, err := b.Read8(ECSMBus4PauseAddr); err == nil && (cur&ECSMBus4PauseBit) != 0 {
-			_ = b.Write8(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
+	if b.client != nil && b.client.handle != 0 {
+		if cur, err := b.read8Locked(ECSMBus4PauseAddr); err == nil && (cur&ECSMBus4PauseBit) != 0 {
+			_ = b.write8Locked(ECSMBus4PauseAddr, cur&^ECSMBus4PauseBit)
 		}
 		return b.client.Close()
 	}
 	return nil
 }
 
-func (b *IT5570LiveBus) Read8(addr uint16) (uint8, error) {
+func (b *IT5570LiveBus) read8Locked(addr uint16) (uint8, error) {
+	if b.client == nil || b.client.handle == 0 {
+		return 0, errors.New("pawnio bus closed")
+	}
 	if _, err := b.client.Call("ioctl_superio_outb", []uint64{0x2E, 0x11}, 0); err != nil {
 		return 0, err
 	}
@@ -250,7 +253,10 @@ func (b *IT5570LiveBus) Read8(addr uint16) (uint8, error) {
 	return uint8(out[0] & 0xFF), nil
 }
 
-func (b *IT5570LiveBus) Write8(addr uint16, val uint8) error {
+func (b *IT5570LiveBus) write8Locked(addr uint16, val uint8) error {
+	if b.client == nil || b.client.handle == 0 {
+		return errors.New("pawnio bus closed")
+	}
 	if _, err := b.client.Call("ioctl_superio_outb", []uint64{0x2E, 0x11}, 0); err != nil {
 		return err
 	}
@@ -270,10 +276,22 @@ func (b *IT5570LiveBus) Write8(addr uint16, val uint8) error {
 	return err
 }
 
-func (b *IT5570LiveBus) smbus4WaitIdle() error {
+func (b *IT5570LiveBus) Read8(addr uint16) (uint8, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.read8Locked(addr)
+}
+
+func (b *IT5570LiveBus) Write8(addr uint16, val uint8) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.write8Locked(addr, val)
+}
+
+func (b *IT5570LiveBus) smbus4WaitIdleLocked() error {
 	deadline := time.Now().Add(50 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		st, err := b.Read8(SMBus4HostA)
+		st, err := b.read8Locked(SMBus4HostA)
 		if err != nil {
 			return err
 		}
@@ -282,39 +300,39 @@ func (b *IT5570LiveBus) smbus4WaitIdle() error {
 		}
 		time.Sleep(1 * time.Millisecond)
 	}
-	st, _ := b.Read8(SMBus4HostA)
+	st, _ := b.read8Locked(SMBus4HostA)
 	return fmt.Errorf("SMBus4 busy (HOSTA=0x%02x)", st)
 }
 
-func (b *IT5570LiveBus) smbus4WaitDone() (uint8, error) {
+func (b *IT5570LiveBus) smbus4WaitDoneLocked() (uint8, error) {
 	deadline := time.Now().Add(50 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		st, err := b.Read8(SMBus4HostA)
+		st, err := b.read8Locked(SMBus4HostA)
 		if err != nil {
 			return 0, err
 		}
 		if (st & 0x7E) != 0 {
-			_ = b.Write8(SMBus4HostA, 0xFE)
+			_ = b.write8Locked(SMBus4HostA, 0xFE)
 			return st, nil
 		}
 		time.Sleep(1 * time.Millisecond)
 	}
-	st, _ := b.Read8(SMBus4HostA)
-	_ = b.Write8(SMBus4HostA, 0xFE)
+	st, _ := b.read8Locked(SMBus4HostA)
+	_ = b.write8Locked(SMBus4HostA, 0xFE)
 	return st, fmt.Errorf("SMBus4 timeout (HOSTA=0x%02x)", st)
 }
 
 func (b *IT5570LiveBus) withSMBus4Paused(fn func() error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	orig, err := b.Read8(ECSMBus4PauseAddr)
+	orig, err := b.read8Locked(ECSMBus4PauseAddr)
 	if err != nil {
 		return err
 	}
-	if err := b.Write8(ECSMBus4PauseAddr, orig|ECSMBus4PauseBit); err != nil {
+	if err := b.write8Locked(ECSMBus4PauseAddr, orig|ECSMBus4PauseBit); err != nil {
 		return err
 	}
-	defer b.clearSMBus4Pause(orig)
+	defer b.clearSMBus4PauseLocked(orig)
 	time.Sleep(6 * time.Millisecond)
 	return fn()
 }
@@ -324,23 +342,23 @@ func (b *IT5570LiveBus) SMBus4ReadWord(addr8, reg uint8) (uint16, uint8, bool, e
 	var st uint8
 	var ok bool
 	err := b.withSMBus4Paused(func() error {
-		if err := b.smbus4WaitIdle(); err != nil {
+		if err := b.smbus4WaitIdleLocked(); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HostA, 0xFE); err != nil {
+		if err := b.write8Locked(SMBus4HostA, 0xFE); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4Trasla, (addr8&0xFE)|0x01); err != nil {
+		if err := b.write8Locked(SMBus4Trasla, (addr8&0xFE)|0x01); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCmd, reg); err != nil {
+		if err := b.write8Locked(SMBus4HoCmd, reg); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCtl, 0x4C); err != nil {
+		if err := b.write8Locked(SMBus4HoCtl, 0x4C); err != nil {
 			return err
 		}
 		var err error
-		st, err = b.smbus4WaitDone()
+		st, err = b.smbus4WaitDoneLocked()
 		if err != nil {
 			return err
 		}
@@ -348,11 +366,11 @@ func (b *IT5570LiveBus) SMBus4ReadWord(addr8, reg uint8) (uint16, uint8, bool, e
 			ok = false
 			return nil
 		}
-		lo, err := b.Read8(SMBus4D0Reg)
+		lo, err := b.read8Locked(SMBus4D0Reg)
 		if err != nil {
 			return err
 		}
-		hi, err := b.Read8(SMBus4D1Reg)
+		hi, err := b.read8Locked(SMBus4D1Reg)
 		if err != nil {
 			return err
 		}
@@ -367,29 +385,29 @@ func (b *IT5570LiveBus) SMBus4WriteWord(addr8, reg uint8, val uint16) (uint8, bo
 	var st uint8
 	var ok bool
 	err := b.withSMBus4Paused(func() error {
-		if err := b.smbus4WaitIdle(); err != nil {
+		if err := b.smbus4WaitIdleLocked(); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HostA, 0xFE); err != nil {
+		if err := b.write8Locked(SMBus4HostA, 0xFE); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4Trasla, addr8&0xFE); err != nil {
+		if err := b.write8Locked(SMBus4Trasla, addr8&0xFE); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCmd, reg); err != nil {
+		if err := b.write8Locked(SMBus4HoCmd, reg); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4D0Reg, uint8(val&0xFF)); err != nil {
+		if err := b.write8Locked(SMBus4D0Reg, uint8(val&0xFF)); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4D1Reg, uint8((val>>8)&0xFF)); err != nil {
+		if err := b.write8Locked(SMBus4D1Reg, uint8((val>>8)&0xFF)); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCtl, 0x4C); err != nil {
+		if err := b.write8Locked(SMBus4HoCtl, 0x4C); err != nil {
 			return err
 		}
 		var err error
-		st, err = b.smbus4WaitDone()
+		st, err = b.smbus4WaitDoneLocked()
 		if err != nil {
 			return err
 		}
@@ -404,23 +422,23 @@ func (b *IT5570LiveBus) SMBus4ReadByte(addr8, reg uint8) (uint8, uint8, bool, er
 	var st uint8
 	var ok bool
 	err := b.withSMBus4Paused(func() error {
-		if err := b.smbus4WaitIdle(); err != nil {
+		if err := b.smbus4WaitIdleLocked(); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HostA, 0xFE); err != nil {
+		if err := b.write8Locked(SMBus4HostA, 0xFE); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4Trasla, (addr8&0xFE)|0x01); err != nil {
+		if err := b.write8Locked(SMBus4Trasla, (addr8&0xFE)|0x01); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCmd, reg); err != nil {
+		if err := b.write8Locked(SMBus4HoCmd, reg); err != nil {
 			return err
 		}
-		if err := b.Write8(SMBus4HoCtl, 0x48); err != nil {
+		if err := b.write8Locked(SMBus4HoCtl, 0x48); err != nil {
 			return err
 		}
 		var err error
-		st, err = b.smbus4WaitDone()
+		st, err = b.smbus4WaitDoneLocked()
 		if err != nil {
 			return err
 		}
@@ -428,7 +446,7 @@ func (b *IT5570LiveBus) SMBus4ReadByte(addr8, reg uint8) (uint8, uint8, bool, er
 			ok = false
 			return nil
 		}
-		val, err = b.Read8(SMBus4D0Reg)
+		val, err = b.read8Locked(SMBus4D0Reg)
 		if err != nil {
 			return err
 		}

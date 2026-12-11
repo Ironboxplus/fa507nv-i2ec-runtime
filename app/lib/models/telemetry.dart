@@ -302,6 +302,11 @@ class PowerStatusSnapshot {
     required this.activeInjected,
     required this.appliedAcl1Ma,
     required this.learnedCapMa,
+    this.tripped = false,
+    this.tripReason = '',
+    this.cooldownS = 0.0,
+    this.hwVindpmEnabled = false,
+    this.vindpmRelaxedMv = 0,
     required this.estInputV,
     required this.estInputW,
     required this.classification,
@@ -333,6 +338,11 @@ class PowerStatusSnapshot {
   final bool activeInjected;
   final int appliedAcl1Ma;
   final int? learnedCapMa;
+  final bool tripped;
+  final String tripReason;
+  final double cooldownS;
+  final bool hwVindpmEnabled;
+  final int vindpmRelaxedMv;
   final double estInputV;
   final double estInputW;
   final ChargerClassification classification;
@@ -369,6 +379,8 @@ class PowerStatusSnapshot {
   String get info1Hex => (charger['info1'] ?? '—').toString();
   String get info2Hex => (charger['info2'] ?? '—').toString();
   String get vindpmHex => (charger['vindpm'] ?? '—').toString();
+  String get control0Hex => (charger['control0'] ?? '—').toString();
+  bool get hwVindpmActive => charger['hw_vindpm_active'] == true;
 
   double get netW => _asDouble(battery['net_w'], 0.0);
   int get currentMa => _asInt(battery['current_ma'], 0);
@@ -398,7 +410,7 @@ class PowerStatusSnapshot {
             .toList();
     final rawEvents = (j['events'] as List?) ?? const [];
     return PowerStatusSnapshot(
-      version: (j['version'] ?? '2.0.0').toString(),
+      version: (j['version'] ?? '2.1.0').toString(),
       mode: (j['mode'] ?? 'live').toString(),
       runtimeKind: (j['runtime_kind'] ?? 'console').toString(),
       mockScenario: j['mock_scenario']?.toString(),
@@ -416,6 +428,11 @@ class PowerStatusSnapshot {
       activeInjected: ctrl['active_injected'] == true,
       appliedAcl1Ma: _asInt(ctrl['applied_acl1_ma'], 0),
       learnedCapMa: ctrl['learned_cap_ma'] == null ? null : _asInt(ctrl['learned_cap_ma'], 0),
+      tripped: ctrl['tripped'] == true,
+      tripReason: (ctrl['trip_reason'] ?? '').toString(),
+      cooldownS: _asDouble(ctrl['cooldown_s'], 0.0),
+      hwVindpmEnabled: ctrl['hw_vindpm_enabled'] == true,
+      vindpmRelaxedMv: _asInt(ctrl['vindpm_relaxed_mv'], 0),
       estInputV: _asDouble(ctrl['est_input_v'], 5.0),
       estInputW: _asDouble(ctrl['est_input_w'], 0.0),
       classification: ChargerClassification.fromJson(_asMap(j['classification'])),
@@ -435,7 +452,7 @@ class PowerStatusSnapshot {
 
   /// Replay sample grounded in actual FA507NV.318 live QC 2800mA capture (`hotfix-qc-2800.json`).
   static PowerStatusSnapshot sampleCapturedQc() => PowerStatusSnapshot(
-        version: '2.0.0',
+        version: '2.1.0',
         mode: 'replay',
         runtimeKind: 'offline_preview',
         mockScenario: 'captured_qc_2800ma',

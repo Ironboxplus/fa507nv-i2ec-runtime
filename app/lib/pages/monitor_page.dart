@@ -281,11 +281,14 @@ class _MonitorPageState extends State<MonitorPage> {
           K50Section(
             title: '输入档位与实时限流调节',
             subtitle: '切换档位或点击应用时原地平滑爬坡（每步 256 mA 校验 ACOK），不会断开 GPD0',
-            trailing: s.learnedCapMa != null
+            trailing: (s.learnedCapMa != null || s.tripped)
                 ? OutlinedButton.icon(
                     onPressed: controlsEnabled ? widget.onResetCap : null,
                     icon: const Icon(Icons.refresh_rounded, size: 15),
-                    label: Text('重置上限 (${s.learnedCapMa}mA)', style: const TextStyle(fontSize: 11.5)),
+                    label: Text(
+                      s.learnedCapMa != null ? '重置上限 (${s.learnedCapMa}mA)' : '解除熔断重试',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
                   )
                 : null,
             child: Column(
@@ -364,14 +367,14 @@ class _MonitorPageState extends State<MonitorPage> {
                           ),
                           Expanded(
                             child: Slider(
-                              value: _sliderVindpm,
+                              value: _sliderVindpm.clamp(4096, 18432),
                               min: 4096,
-                              max: 16384,
-                              divisions: 36,
+                              max: 18432,
+                              divisions: 42,
                               onChanged: controlsEnabled
                                   ? (v) => setState(() {
                                         _sliderVindpm = (v / 341.33).round() * 341.33;
-                                        _sliderVindpm = _sliderVindpm.clamp(4096, 16384);
+                                        _sliderVindpm = _sliderVindpm.clamp(4096, 18432);
                                         _dirty = true;
                                       })
                                   : null,
@@ -572,6 +575,8 @@ class _ProfileCard extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               '${profile.targetMa} mA · VINDPM ${(profile.vindpmMv / 1000.0).toStringAsFixed(2)}V',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: AppTheme.mono(context, size: 11, color: p.textSecondary),
             ),
             const SizedBox(height: 3),

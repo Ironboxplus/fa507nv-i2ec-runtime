@@ -168,10 +168,12 @@ type HotfixDaemon struct {
 	reportsDir   string
 	pollInterval time.Duration
 
-	mu               sync.Mutex
-	snapMu           sync.RWMutex
-	abortFlag        atomic.Bool
-	startedAt        time.Time
+	mu                     sync.Mutex
+	snapMu                 sync.RWMutex
+	abortCount             atomic.Int32
+	testWG                 sync.WaitGroup
+	userDisabledDuringTest bool
+	startedAt              time.Time
 	config           HotfixConfig
 	ctrl             *HotfixController
 	icID             map[string]any
@@ -220,7 +222,7 @@ func NewHotfixDaemon(
 	}
 	d.config = d.loadConfig()
 	d.ctrl = NewHotfixController(bus, d.config.TargetMA, d.config.VindpmMV)
-	d.ctrl.AbortFn = func() bool { return d.abortFlag.Load() }
+	d.ctrl.AbortFn = func() bool { return d.abortCount.Load() > 0 }
 	d.ctrl.ACOKWait = time.Duration(d.config.ACOKWaitS * float64(time.Second))
 	if acokPoll > 0 {
 		d.ctrl.ACOKPoll = acokPoll
@@ -253,6 +255,9 @@ func NewHotfixDaemon(
 	}
 	if !ok {
 		return nil, fmt.Errorf("ISL9238C ID mismatch: mfr=0x%04x dev=0x%04x", mfr, dev)
+	}
+	if recV, raw039, verr := RecoverStaleHWVindpm(bus); verr == nil && recV {
+		d.recordEvent("warn", fmt.Sprintf("检测到残留硬件 VINDPM 开启位 (0x39=0x%04x bit2=0)，已自动恢复原厂默认并清零 0x4B", raw039))
 	}
 	d.recordEvent("info", fmt.Sprintf("服务启动 (%s/%s) · ISL9238C OK (0x%04x/0x%04x)", mode, runtimeKind, mfr, dev))
 	d.tickOnce()
@@ -423,7 +428,7 @@ func (d *HotfixDaemon) tickOnce() {
 		}
 		act = res.Action
 	} else {
-		if d.ctrl.ActiveInjected || d.ctrl.AppliedACL1MA > 0 {
+		if d.ctrl.ActiveInjected || d.ctrl.AppliedACL1MA > 0 || d.ctrl.HWVindpmEnabled || d.ctrl.PDReadMasked {
 			d.ctrl.Revert("user_disabled")
 		}
 		act = "paused_by_user"
@@ -489,10 +494,14 @@ func (d *HotfixDaemon) tickOnce() {
 	ec.SMBus4Paused = (r030e & ECSMBus4PauseBit) != 0
 	cls := ClassifyCharger(ec, chg, d.ctrl.ActiveInjected, d.ctrl.AppliedACL1MA)
 	if d.ctrl.Tripped && !ec.BarrelAC && ec.PDINActive {
+		cnt := d.ctrl.TripFaultCount
+		if cnt == 0 {
+			cnt = d.ctrl.FaultCountRecent()
+		}
 		cls = Classification{
 			Code:   "fault_tripped",
 			Label:  "连续过流/掉电已自动熔断",
-			Detail: fmt.Sprintf("120s 内触发 %d 次保护 (%s)，已降到底限仍不稳定，停止注入以防反复重启；点击重置上限或切换低功率档后恢复。", d.ctrl.FaultCountRecent(), d.ctrl.TripReason),
+			Detail: fmt.Sprintf("120s 内触发 %d 次保护 (%s)，已降到底限仍不稳定，停止注入以防反复重启；点击重置上限或切换低功率档后恢复。", cnt, d.ctrl.TripReason),
 			Tone:   "coral",
 		}
 	}
@@ -566,6 +575,7 @@ func (d *HotfixDaemon) tickOnce() {
 			"applied_acl1_ma":   d.ctrl.AppliedACL1MA,
 			"learned_cap_ma":    d.ctrl.LearnedCapMA,
 			"vindpm_relaxed_mv": d.ctrl.VindpmRelaxedMV,
+			"fault_count_120s":  d.ctrl.FaultCountRecent(),
 			"fault_count_60s":   d.ctrl.FaultCountRecent(),
 			"tripped":           d.ctrl.Tripped,
 			"trip_reason":       d.ctrl.TripReason,
@@ -621,15 +631,16 @@ func (d *HotfixDaemon) Start() {
 
 func (d *HotfixDaemon) Stop(reason string) {
 	d.once.Do(func() {
-		d.abortFlag.Store(true)
+		d.abortCount.Add(1)
 		close(d.stopCh)
 		<-d.doneCh
+		d.testWG.Wait()
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		prev := len(d.ctrl.History)
 		d.ctrl.Revert(reason)
 		d.syncCtrlHistoryLocked(prev)
-		d.abortFlag.Store(false)
+		d.abortCount.Add(-1)
 	})
 }
 
@@ -676,10 +687,17 @@ func (d *HotfixDaemon) GetDiag() map[string]any {
 }
 
 func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error) {
+	aborted := false
 	if rawEn, ok := body["enabled"]; ok {
 		if b, ok2 := rawEn.(bool); ok2 && !b {
-			d.abortFlag.Store(true)
-			defer d.abortFlag.Store(false)
+			d.abortCount.Add(1)
+			aborted = true
+		}
+	}
+	releaseAbort := func() {
+		if aborted {
+			d.abortCount.Add(-1)
+			aborted = false
 		}
 	}
 	d.mu.Lock()
@@ -698,6 +716,7 @@ func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error)
 		} else if prof == "custom" {
 			d.config.Profile = "custom"
 		} else {
+			releaseAbort()
 			d.mu.Unlock()
 			return nil, fmt.Errorf("unknown profile: %s", prof)
 		}
@@ -751,8 +770,10 @@ func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error)
 	d.saveConfigLocked()
 	var applyInfo map[string]any
 	if !d.config.Enabled {
+		d.userDisabledDuringTest = true
 		d.ctrl.TargetMA = d.config.TargetMA
 		d.ctrl.VindpmMV = d.config.VindpmMV
+		d.ctrl.VindpmRelaxedMV = 0
 		d.ctrl.Revert("user_disabled")
 		d.recordEvent("info", "用户暂停热补丁，已恢复原厂 EC 状态")
 		applyInfo = map[string]any{"applied_now": false, "reverted": true}
@@ -763,22 +784,25 @@ func (d *HotfixDaemon) UpdateConfig(body map[string]any) (map[string]any, error)
 		applyInfo = map[string]any{"applied_now": applied, "final_acl1_ma": finalMA, "ramped_ok": ok}
 	}
 	d.syncCtrlHistoryLocked(prevHist)
+	cfgSnap := d.config
+	releaseAbort()
 	d.mu.Unlock()
 
 	d.tickOnce()
-	return map[string]any{"ok": true, "config": d.config, "apply": applyInfo, "status": d.GetStatus()}, nil
+	return map[string]any{"ok": true, "config": cfgSnap, "apply": applyInfo, "status": d.GetStatus()}, nil
 }
 
 func (d *HotfixDaemon) ActionRevert() map[string]any {
-	d.abortFlag.Store(true)
-	defer d.abortFlag.Store(false)
+	d.abortCount.Add(1)
 	d.mu.Lock()
 	d.config.Enabled = false
+	d.userDisabledDuringTest = true
 	d.saveConfigLocked()
 	prev := len(d.ctrl.History)
 	d.ctrl.Revert("manual_emergency_revert")
 	d.syncCtrlHistoryLocked(prev)
 	d.recordEvent("warn", "已执行一键安全回滚（GPD0=0 / 512mA）并暂停补丁")
+	d.abortCount.Add(-1)
 	d.mu.Unlock()
 
 	d.tickOnce()
@@ -843,14 +867,28 @@ func (d *HotfixDaemon) ActionStartTest(durationS float64) map[string]any {
 		"summary":     nil,
 		"last_report": lastRep,
 	}
+	d.userDisabledDuringTest = false
 	snap := copyMap(d.testState)
+	d.testWG.Add(1)
 	d.mu.Unlock()
 
 	go d.runControlledTest(durationS)
 	return map[string]any{"ok": true, "test_state": snap}
 }
 
+func (d *HotfixDaemon) sleepOrStop(dur time.Duration) bool {
+	t := time.NewTimer(dur)
+	defer t.Stop()
+	select {
+	case <-d.stopCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func (d *HotfixDaemon) runControlledTest(durationS float64) {
+	defer d.testWG.Done()
 	d.mu.Lock()
 	prevEnabled := d.config.Enabled
 	d.recordEvent("info", fmt.Sprintf("开始 %.0fs 受控对比测试（基线 → 爬坡 → 自动回滚）", durationS))
@@ -881,7 +919,9 @@ func (d *HotfixDaemon) runControlledTest(durationS float64) {
 		baseSamples = append(baseSamples, b)
 		d.testState["progress"] = math.Round(15.0*float64(i+1)/4.0) / 100.0
 		d.mu.Unlock()
-		time.Sleep(500 * time.Millisecond)
+		if !d.sleepOrStop(500 * time.Millisecond) {
+			return
+		}
 	}
 	var sumW float64
 	var sumMV int
@@ -941,7 +981,9 @@ func (d *HotfixDaemon) runControlledTest(durationS float64) {
 			if stopEarly {
 				break
 			}
-			time.Sleep(800 * time.Millisecond)
+			if !d.sleepOrStop(800 * time.Millisecond) {
+				return
+			}
 		}
 		endW := baseW
 		peakMV := baseMV
@@ -965,7 +1007,9 @@ func (d *HotfixDaemon) runControlledTest(durationS float64) {
 	d.mu.Lock()
 	d.testState["phase"] = "reverting"
 	d.ctrl.Revert("controlled_test_done")
-	d.config.Enabled = prevEnabled
+	if !d.userDisabledDuringTest {
+		d.config.Enabled = prevEnabled
+	}
 	d.mu.Unlock()
 
 	_ = os.MkdirAll(d.reportsDir, 0o755)
@@ -1001,9 +1045,12 @@ func (d *HotfixDaemon) SetMockScenario(scenario string) (map[string]any, error) 
 	}
 	d.mu.Lock()
 	d.ctrl.unmaskECPDRead()
+	d.ctrl.restoreHWVindpm()
 	d.ctrl.ActiveInjected = false
 	d.ctrl.AppliedACL1MA = 0
 	d.ctrl.LearnedCapMA = nil
+	d.ctrl.VindpmRelaxedMV = 0
+	d.ctrl.lastSessionWasPPS = false
 	d.ctrl.ResetFaults()
 	mb.SetScenario(scenario)
 	d.recordEvent("info", "[模拟] 切换充电场景 → "+scenario)

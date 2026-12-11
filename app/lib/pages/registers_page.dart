@@ -218,6 +218,10 @@ class RegistersPage extends StatelessWidget {
               if (islMap.isEmpty) ...[
                 ValueRow(label: '0x14 · ChargeCurrentLimit', value: '${s.chgCurMa} mA'),
                 ValueRow(label: '0x15 · MaxSystemVoltage', value: '${s.maxVsysMv ?? '—'} mV'),
+                ValueRow(
+                  label: '0x39 · Control0 (HW VINDPM)',
+                  value: '${s.control0Hex} (${s.hwVindpmActive ? '已开启' : '关闭'})',
+                ),
                 ValueRow(label: '0x3A · Information1', value: s.info1Hex),
                 ValueRow(label: '0x3B · AdapterCurrentLimit2', value: '${s.acl2Ma ?? '—'} mA'),
                 ValueRow(label: '0x3F · AdapterCurrentLimit1', value: '${s.acl1Ma} mA'),

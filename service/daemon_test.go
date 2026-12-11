@@ -309,7 +309,7 @@ func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
 		t.Fatalf("expected stable convergence at 1536mA, got act=%s final=%d", res3.Action, res3.FinalACL1MA)
 	}
 
-	// Now force a floor-level brownout at 768 mA -> unsteppable cap (512 mA) on fault #3 -> MUST trip!
+	// Now force a floor-level brownout at 768 mA -> unsteppable cap (512 mA) on fault #4 -> MUST trip!
 	now = now.Add(5 * time.Second)
 	bus.BrownoutMA = 600
 	bus.ISL[ISLRegInfo2] = 0x0116
@@ -320,10 +320,13 @@ func TestOCPHiccupRetainsCapAndTripsBreaker(t *testing.T) {
 	now = now.Add(10 * time.Second)
 	bus.SetScenario("pps_11v")
 	bus.ACOKDelay = 0
-	bus.BrownoutMA = 600 // fails at 768 mA -> drops to floor 512 mA (unsteppable!) -> trips!
+	bus.BrownoutMA = 600 // fault #4: fails at 768 mA -> drops to floor 512 mA (unsteppable!) -> trips!
 	_, _ = ctrl.Step()
 	if !ctrl.Tripped || ctrl.ActiveInjected {
 		t.Fatalf("expected circuit breaker tripped & reverted at floor 512 mA, tripped=%v active=%v", ctrl.Tripped, ctrl.ActiveInjected)
+	}
+	if (bus.ISL[ISLRegVINDPM] & 0x3F00) != 0x0C00 {
+		t.Fatalf("expected 0x4B reset to 0x0C00 on trip revert, got 0x%04x", bus.ISL[ISLRegVINDPM])
 	}
 	resTrip, _ := ctrl.Step()
 	if resTrip.Action != "fault_tripped" {
@@ -426,5 +429,113 @@ func TestPPSKeepAliveShieldMasksAndRestores0308(t *testing.T) {
 	}
 	if (ppsBus.Mem[ECPDDevFlagsAddr] & ECIT8857PresentBit) == 0 {
 		t.Fatalf("expected 0x0308 bit 3 restored, got 0x%02x", ppsBus.Mem[ECPDDevFlagsAddr])
+	}
+}
+
+func TestCase3BreakerDoesNotSelfResetAndCase3To1CleansUp(t *testing.T) {
+	now := time.Unix(1700001000, 0)
+	bus := NewMockECBus("pd_low_20w")
+	bus.ACOKDelay = 0
+	bus.BrownoutMA = 600 // fails immediately at 768 mA -> floor 512 mA (unsteppable)
+
+	ctrl := NewHotfixController(bus, 1800, 8190)
+	ctrl.SleepFn = func(time.Duration) {}
+	ctrl.NowFn = func() time.Time { return now }
+
+	// Trip Case 3 itself 3 times at floor 512 mA -> MUST trip and STAY tripped!
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			now = now.Add(10 * time.Second)
+			bus.SetScenario("pd_low_20w")
+			bus.ACOKDelay = 0
+			bus.BrownoutMA = 600
+		}
+		_, _ = ctrl.Step()
+		if i < 2 {
+			// Simulate ACOK staying low past 2 s grace -> revert, then recover on next loop
+			now = now.Add(3 * time.Second)
+			bus.ISL[ISLRegInfo2] = 0x0116
+			_, _ = ctrl.Step()
+		}
+	}
+	if !ctrl.Tripped || ctrl.AppliedACL1MA != 0 || ctrl.HWVindpmEnabled {
+		t.Fatalf("expected Case 3 tripped & cleaned up, tripped=%v acl1=%d hwv=%v", ctrl.Tripped, ctrl.AppliedACL1MA, ctrl.HWVindpmEnabled)
+	}
+	// Very next Step() on the SAME Fixed PD charger MUST remain fault_tripped (no infinite loop!).
+	resNext, _ := ctrl.Step()
+	if !ctrl.Tripped || resNext.Action != "fault_tripped" {
+		t.Fatalf("Case 3 breaker bypassed itself! tripped=%v act=%s", ctrl.Tripped, resNext.Action)
+	}
+
+	// Now test Case 3 -> Case 1 (multi-port PD upgrade <45W -> 100W) cleans up 0x39 & 0x4B without touching 100W 0x3F.
+	bus2 := NewMockECBus("pd_low_20w")
+	bus2.ACOKDelay = 0
+	ctrl2 := NewHotfixController(bus2, 2000, 8190)
+	ctrl2.SleepFn = func(time.Duration) {}
+	resBoost, _ := ctrl2.Step()
+	if resBoost.Action != "boosted_low_power_pd" || !ctrl2.HWVindpmEnabled || (bus2.ISL[ISLRegControl0]&ISLC0DisableVregBit) != 0 {
+		t.Fatalf("Case 3 boost failed: act=%s hwv=%v c0=0x%04x", resBoost.Action, ctrl2.HWVindpmEnabled, bus2.ISL[ISLRegControl0])
+	}
+	// Re-negotiate to 100W PD without unplugging
+	bus2.Mem[0x05B1] = 100
+	bus2.Mem[0x05B2], bus2.Mem[0x05B3] = uint8(20000>>8), uint8(20000&0xFF)
+	bus2.Mem[0x05B4], bus2.Mem[0x05B5] = uint8(5000>>8), uint8(5000&0xFF)
+	bus2.ISL[ISLRegACL1] = 0x1228 // 4648 mA set by stock EC
+	resPass, _ := ctrl2.Step()
+	if resPass.Action != "passthrough_high_power_pd" || ctrl2.HWVindpmEnabled || ctrl2.AppliedACL1MA != 0 {
+		t.Fatalf("Case 3->1 cleanup failed: act=%s hwv=%v acl1=%d", resPass.Action, ctrl2.HWVindpmEnabled, ctrl2.AppliedACL1MA)
+	}
+	if (bus2.ISL[ISLRegControl0]&ISLC0DisableVregBit) == 0 || bus2.ISL[ISLRegVINDPM] != 0x0C00 || bus2.ISL[ISLRegACL1] != 0x1228 {
+		t.Fatalf("Case 3->1 regs wrong: c0=0x%04x 4b=0x%04x 3f=0x%04x", bus2.ISL[ISLRegControl0], bus2.ISL[ISLRegVINDPM], bus2.ISL[ISLRegACL1])
+	}
+}
+
+func TestBrownoutDebounceGraceAndNonPPSVindpmAndCrashRecovery(t *testing.T) {
+	// 1. Startup crash recovery restores leaked 0x39 bit2=0 and stale 0x4B.
+	busCrash := NewMockECBus("barrel")
+	busCrash.ISL[ISLRegControl0] = 0x0060 // leaked bit2=0
+	busCrash.ISL[ISLRegVINDPM] = 0x3600   // stale 18.4V
+	rec, rawC0, err := RecoverStaleHWVindpm(busCrash)
+	if err != nil || !rec || rawC0 != 0x0060 || busCrash.ISL[ISLRegControl0] != 0x0064 || busCrash.ISL[ISLRegVINDPM] != 0x0C00 {
+		t.Fatalf("RecoverStaleHWVindpm failed: rec=%v raw=0x%04x c0=0x%04x 4b=0x%04x err=%v", rec, rawC0, busCrash.ISL[ISLRegControl0], busCrash.ISL[ISLRegVINDPM], err)
+	}
+
+	// 2. Brownout backoff followed 500 ms later by ACOK=0 (inside 1.25s t_ADP_DEB)
+	// MUST NOT double-count fault or double-slash LearnedCapMA!
+	now := time.Unix(1700002000, 0)
+	bus := NewMockECBus("pps_11v")
+	bus.ACOKDelay = 0
+	bus.BrownoutMA = 2700
+	ctrl := NewHotfixController(bus, 3800, 9500)
+	ctrl.SleepFn = func(time.Duration) {}
+	ctrl.NowFn = func() time.Time { return now }
+
+	res1, _ := ctrl.Step()
+	if res1.Action != "injected_with_backoff" || ctrl.LearnedCapMA == nil || *ctrl.LearnedCapMA != 1920 {
+		t.Fatalf("expected initial backoff to 1920, got act=%s cap=%v", res1.Action, ctrl.LearnedCapMA)
+	}
+	// Verify relaxed VINDPM (7500 mV) was written immediately to 0x4B on PPS brownout!
+	if bus.ISL[ISLRegVINDPM] != EncodeVindpmMV(PPSRelaxedVindpmMV) {
+		t.Fatalf("expected immediate relaxed 0x4B=0x%04x, got 0x%04x", EncodeVindpmMV(PPSRelaxedVindpmMV), bus.ISL[ISLRegVINDPM])
+	}
+	// 500 ms later, simulate ACOK still 0 during t_ADP_DEB: must wait in brownout_recovering!
+	now = now.Add(500 * time.Millisecond)
+	bus.BrownoutMA = 1000
+	bus.ISL[ISLRegInfo2] = 0x0116
+	resGrace, _ := ctrl.Step()
+	if resGrace.Action != "brownout_recovering" || *ctrl.LearnedCapMA != 1920 || ctrl.FaultCountRecent() != 1 {
+		t.Fatalf("double-fault inside t_ADP_DEB grace! act=%s cap=%d faults=%d", resGrace.Action, *ctrl.LearnedCapMA, ctrl.FaultCountRecent())
+	}
+
+	// 3. Non-PPS 12V decoy brownout MUST NOT relax VINDPM down to 7500 mV!
+	bus12 := NewMockECBus("qc_5v")
+	bus12.SourceV = 12.0
+	bus12.ACOKDelay = 0
+	bus12.BrownoutMA = 1800
+	ctrl12 := NewHotfixController(bus12, 2000, 10920)
+	ctrl12.SleepFn = func(time.Duration) {}
+	_, _ = ctrl12.Step()
+	if ctrl12.VindpmRelaxedMV != 0 || bus12.ISL[ISLRegVINDPM] != EncodeVindpmMV(10920) {
+		t.Fatalf("12V non-PPS VINDPM falsely relaxed: relaxed=%d reg=0x%04x", ctrl12.VindpmRelaxedMV, bus12.ISL[ISLRegVINDPM])
 	}
 }
